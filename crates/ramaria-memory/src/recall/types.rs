@@ -279,17 +279,21 @@ pub struct RecallInput<'a, R: RetrieverSource + ?Sized, K: KeywordMirrorSource +
 /// - `touch`: 命中 L1 后是否刷新访问时间；`true`（默认，产品口径）刷新，
 ///   `false` 跳过写库（评测口径：同一夹具在条件间与续跑时保持相同访问时间）。
 ///   关闭只跳过写库，本次排序与分数仍按现有 `last_accessed_at` 计算。
+/// - `utt_chunk_chars`: `Some(n)` 时 utt 片段按固定 `n` 字符切块渲染（flat-rag 对照）；
+///   `None`（默认）保持整块语义（块内不截断）。
 pub struct RecallOptions<'a> {
     pub trace: Option<&'a mut RecallTrace>,
     pub touch: bool,
+    pub utt_chunk_chars: Option<usize>,
 }
 
 impl Default for RecallOptions<'_> {
-    /// 默认口径：不采集轨迹、刷新访问时间（与产品路径逐字段一致）。
+    /// 默认口径：不采集轨迹、刷新访问时间、原文整块渲染（与产品路径逐字段一致）。
     fn default() -> Self {
         Self {
             trace: None,
             touch: true,
+            utt_chunk_chars: None,
         }
     }
 }

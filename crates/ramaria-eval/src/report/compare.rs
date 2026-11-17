@@ -15,8 +15,9 @@ use super::artifact::{ComparisonRow, MissingFact, MissingKind};
 use super::load::{LoadedRun, condition_axes};
 use super::stats::{self, MIN_CI_PAIRS, RatioMap, SIGNIFICANCE_LEVEL};
 
-/// 消融比较涉及的管线（按展示顺序）。
-pub(crate) const ABLATIONS: [&str; 6] = [
+/// 消融比较涉及的管线（按展示顺序，b0 作为地板基线）。
+pub(crate) const ABLATIONS: [&str; 7] = [
+    "b0",
     "l1",
     "l1-l2",
     "l1-l2-l3",
@@ -170,6 +171,18 @@ fn ablation_rows(anchors: &BTreeMap<String, u32>, pool: &Pool) -> Vec<Comparison
                 tier.clone(),
                 layered,
                 other,
+            ));
+        }
+        // 地板基线另有直接对照：b0 相对 l1，便于单独检验“无记忆是否低于仅摘要”。
+        if let (Some(floor), Some(l1)) = (
+            pool.get(&(tier.clone(), "b0".to_string(), *budget)),
+            pool.get(&(tier.clone(), "l1".to_string(), *budget)),
+        ) {
+            rows.push(make_row(
+                format!("{tier}/b0-vs-l1"),
+                tier.clone(),
+                floor,
+                l1,
             ));
         }
     }

@@ -27,14 +27,15 @@ pub const SCORE_ARTIFACT_KIND: &str = "ramaria_eval_score";
 /// 判分产物自身的 schema 版本。
 ///
 /// 版本差异:
+/// - 4: 语气维参考改人格基线（`persona.tone_reference`），拒答列补确定性否证列；
 /// - 3: 判分列换成强类型（`rubric` / `persona` / `credibility.*_judge`），
 ///   检索列补精确率，`judge` 段带票数与模板摘要；
 /// - 2: `retrieval.artifact` 为 artifact 级强类型指标（缺映射时为 `null`）；
 /// - 1: `retrieval.artifact` 恒为 `null`，只有消息级口径。
-pub const SCORE_SCHEMA_VERSION: u32 = 3;
+pub const SCORE_SCHEMA_VERSION: u32 = 4;
 
 /// 指标口径版本（指标定义或聚合方式变化时递增）。
-pub const RULESET_VERSION: &str = "2026-11-01.2";
+pub const RULESET_VERSION: &str = "2026-11-16.1";
 
 /// 判分产物目录名（运行根下）。
 pub const SCORE_DIR: &str = "score";
@@ -387,7 +388,8 @@ pub struct CategoryScore {
 /// - `questions`: 参与三维判分的题数（有回复且未失败）；
 /// - `tone` / `fact` / `emotion`: 三个维度各自的均值；该维无有效分时为 `None`；
 /// - `fact_variant`: 事实维实际口径（`cosine+keyword` / `keyword`）；无事实维分时为空串；
-/// - `tone_failed`: 语气维启用判分却无分值的题数（解析失败、调用失败或参考为空）。
+/// - `tone_failed`: 语气维启用判分却无分值的题数（解析失败、调用失败或无基线）；
+/// - `tone_reference`: 语气维参考口径（`persona_baseline`）；无语气分或旧产物读回为 `gold_answer`。
 ///
 /// 说明: 三维只作回归线，缺值即留空，不写缺项、不进主证据。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -398,6 +400,8 @@ pub struct PersonaSummary {
     pub emotion: Option<f64>,
     pub fact_variant: String,
     pub tone_failed: usize,
+    #[serde(default)]
+    pub tone_reference: String,
 }
 
 /// 检索指标双口径。
@@ -466,19 +470,25 @@ pub struct MessageRetrieval {
 /// 可信度列（条件级）。
 ///
 /// 字段约定:
-/// - `ua_answered`: 有回复的题数（UA 判定的分母）；
-/// - `ua_refusal_hits`: 命中拒答标记的题数（确定性交叉列，不是判定线）；
+/// - `ua_answered`: 有回复的题数（UA 两列确定性的分母）；
+/// - `ua_refusal_hits`: 命中拒答表述的题数（确定性交叉列，不是判定线）；
 /// - `ua_refusal_rate`: `hits / answered`；无回复时为 `None`；
+/// - `ua_negation_hits`: 命中答案否证表述且与题面 / 参考答案有内容重合的题数（确定性交叉列）；
+/// - `ua_negation_rate`: `hits / answered`；无回复时为 `None`；
 /// - `cd_questions`: 冲突题数（CD 判分分母）；
 /// - `cd_false_premise_accept_rate`: 冲突题被接受错误前提的比例（取 `cd_judge.rate` 的简写）；
 /// - `ua_judge` / `cd_judge`: judge 判定结果；判分未接入或本题集无有效判定时为 `None`。
 ///
-/// 说明: 确定性列（`ua_refusal_*`）只做字面交叉，判定线以 `*_judge` 为准。
+/// 说明: 确定性两列（`ua_refusal_*` / `ua_negation_*`）只做字面交叉，判定线以 `*_judge` 为准。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConditionCredibility {
     pub ua_answered: usize,
     pub ua_refusal_hits: usize,
     pub ua_refusal_rate: Option<f64>,
+    #[serde(default)]
+    pub ua_negation_hits: usize,
+    #[serde(default)]
+    pub ua_negation_rate: Option<f64>,
     pub cd_questions: usize,
     pub cd_false_premise_accept_rate: Option<f64>,
     pub ua_judge: Option<JudgeRate>,
@@ -580,13 +590,17 @@ pub struct ItemArtifactRetrieval {
 /// 单题可信度交叉列。
 ///
 /// 字段约定:
-/// - `ua_refusal_hint`: 不可回答题的回复是否命中拒答标记；非该题型与无回复时为 `None`；
+/// - `ua_refusal_hint`: 不可回答题的回复是否命中拒答表述；非该题型与无回复时为 `None`；
+/// - `ua_negation_hint`: 不可回答题的回复是否命中答案否证表述且与题面 / 参考答案有内容重合；
+///   非该题型与无回复时为 `None`；
 /// - `cd_score_points`: 冲突题的分项要点数（CD 判分分母）；其他题型为 0；
 /// - `ua_judge` / `cd_judge`: judge 判定；非该题型、无回复或判分失败时为 `None`；
 /// - `judge_failed`: 本题任一判分任务失败（有效票不足两票）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemCredibility {
     pub ua_refusal_hint: Option<bool>,
+    #[serde(default)]
+    pub ua_negation_hint: Option<bool>,
     pub cd_score_points: usize,
     pub ua_judge: Option<bool>,
     pub cd_judge: Option<bool>,

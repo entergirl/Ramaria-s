@@ -257,6 +257,11 @@ pub(super) async fn prepare_request(
         knowledge_facts,
         rag_covered_labels: &rag_covered_labels,
         knowledge_budget_chars: Some(config.knowledge.injection_budget_chars),
+        // 脉络层预算：评测 max_chars 覆盖，评测未给时取配置键（产品与评测同源）
+        memory_budget_chars: eval
+            .and_then(|options| options.max_chars)
+            .map(|value| value as usize)
+            .or(Some(config.retrieval.memory_layer_budget_chars)),
         injection: &config.injection,
         style_enabled,
         rag_text: memory_context.as_deref(),

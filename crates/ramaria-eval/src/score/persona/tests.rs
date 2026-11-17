@@ -6,12 +6,17 @@
 //! - 语气维只断言解析与模板文本，模型行为由判分模块的 mock 用例覆盖
 //! - 条件汇总用构造结果直接吸收，不依赖逐题产物文件
 
+use ramaria_core::types::{
+    PersonaExample, PersonaStyleStats, PersonalityTrait, StyleRuleSource, StyleStatsStatus,
+    TraitLayer, TraitSource, TraitStatus,
+};
 use ramaria_testkit::MockEmbedding;
 
 use super::emotion::{EmotionScore, score_emotion_item};
 use super::fact::{
     FactScore, content_bigrams, keyword_hit_norm_score, keyword_hit_score, score_fact_item,
 };
+use super::reference::render_reference;
 use super::tone::{parse_judge_score, tone_system_prompt};
 use super::*;
 
@@ -38,6 +43,7 @@ fn persona_of(tone: Option<u8>, fact: Option<f64>, emotion: Option<f64>) -> Pers
             marker_hit: 0,
         }),
         reference: PERSONA_REFERENCE.to_string(),
+        tone_reference: PERSONA_REFERENCE.to_string(),
     }
 }
 
@@ -175,6 +181,77 @@ fn tone_system_prompt_is_rubric_with_anchors() {
 }
 
 // =========================================================
+// 语气基线
+// =========================================================
+
+/// 风格规则、示例与 active 画像各出一段；deprecated 画像不进基线。
+#[test]
+fn reference_renders_three_sections_and_skips_deprecated() {
+    let style = PersonaStyleStats::new(
+        "lifebench-s1".to_string(),
+        12,
+        "{}".to_string(),
+        1,
+        Some("回复很短，语气随意".to_string()),
+        StyleRuleSource::Template,
+        StyleStatsStatus::Ready,
+    );
+    let example = PersonaExample::new(
+        "lifebench-s1".to_string(),
+        "在吗".to_string(),
+        "在的".to_string(),
+    );
+    let active = PersonalityTrait::new(
+        "lifebench-s1".to_string(),
+        TraitLayer::Primary,
+        "温和".to_string(),
+        "说话轻声细语".to_string(),
+        TraitSource::Event,
+        1,
+    );
+    let mut deprecated = PersonalityTrait::new(
+        "lifebench-s1".to_string(),
+        TraitLayer::Accent,
+        "急躁".to_string(),
+        "容易催人".to_string(),
+        TraitSource::Event,
+        2,
+    );
+    deprecated.status = TraitStatus::Deprecated;
+
+    let text = render_reference(
+        Some(&style),
+        std::slice::from_ref(&example),
+        &[active, deprecated],
+    )
+    .expect("三段都有内容应产出基线");
+    assert!(text.contains("【风格规则】回复很短，语气随意"));
+    assert!(text.contains("对方：在吗 / 你：在的"));
+    assert!(text.contains("温和：说话轻声细语"));
+    assert!(!text.contains("急躁"), "deprecated 画像不进基线");
+    assert!(
+        text.find("【风格规则】") < text.find("【对话示例】"),
+        "三段顺序固定"
+    );
+}
+
+/// 三份来源都没有内容时返回 `None`，不产出空基线。
+#[test]
+fn reference_is_none_when_all_sources_empty() {
+    assert!(render_reference(None, &[], &[]).is_none());
+    let blank = PersonaStyleStats::new(
+        "lifebench-s1".to_string(),
+        0,
+        "{}".to_string(),
+        1,
+        None,
+        StyleRuleSource::None,
+        StyleStatsStatus::Insufficient,
+    );
+    assert!(render_reference(Some(&blank), &[], &[]).is_none());
+}
+
+// =========================================================
 // 条件汇总
 // =========================================================
 
@@ -192,6 +269,10 @@ fn sums_average_tone_over_questions() {
     assert_eq!(summary.emotion, Some(0.5));
     assert_eq!(summary.tone_failed, 0);
     assert_eq!(summary.fact_variant, "keyword");
+    assert_eq!(
+        summary.tone_reference, PERSONA_REFERENCE,
+        "口径随逐题结果带出"
+    );
 }
 
 /// 一题语气解析失败：只记失败数，均值只算另一题。

@@ -33,4 +33,5 @@ pub use runner::{RunReport, run, should_skip};
 pub(crate) use runner::{execute, load_tiers, run_with_control};
 pub(crate) use state::RUN_ARTIFACT_KIND;
 pub use state::{ConditionState, ItemKey, RunState, RunStatus, RunTierRef};
+pub(crate) use workspace::tier_slug;
 pub use workspace::{BaselineProduct, ITEMS_FILE, RUN_FILE, RunWorkspace, WORK_DIR};

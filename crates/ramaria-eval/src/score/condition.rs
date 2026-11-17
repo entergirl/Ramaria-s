@@ -9,6 +9,8 @@
 //! - 均值只在参与判分的题上取算术平均，样本为 0 时整列留 null
 //! - 用量两路分开：答案按逐题产物累加，判分按条件前后差值取增量，结果交给 usage.json
 
+use std::collections::BTreeMap;
+
 use futures::{StreamExt, stream};
 use ramaria_core::error::RamariaResult;
 use ramaria_core::traits::{EmbeddingProvider, LlmUsage};
@@ -259,7 +261,8 @@ fn measure_all(
 /// - `resolver`: 单元证据解析器；`None` 表示工作库缺失或该条件无召回轨迹，检索列整列留 `null`；
 /// - `index`: 档位 artifact 反查表；`None` 表示映射缺失，artifact 列留 `null`；
 /// - `embedder`: 该条件工作库的嵌入 provider；`None` 表示向量通道不可用，事实维降级；
-/// - `judge`: 判分句柄；`None` 表示本次不判分，判分列与语气维整列留 `null`。
+/// - `judge`: 判分句柄；`None` 表示本次不判分，判分列与语气维整列留 `null`；
+/// - `tone_references`: persona → 人格基线；`None` 表示未取基线，语气维不派发。
 ///
 /// 返回:
 /// - 条件汇总、逐题行与本次条件的用量；题目计数满足 `questions = scored + skipped_no_gold + failed_items`；
@@ -267,7 +270,8 @@ fn measure_all(
 /// - 检索均值只统计拿到指标的题，空 gold 与失败题不计入；两列各自按自身 gold 判定参与题；
 /// - 判分失败只累加 `judge_failed`，不中断条件；
 /// - 判分按任务分四趟推进，趟内按句柄并发度并行、结果按题目下标装配，逐题字段与串行判分等价；
-/// - 人格三维与判分句柄解耦：无 judge 时语气维留空，事实维与情感维照常产出。
+/// - 人格三维与判分句柄解耦：无 judge 时语气维留空，事实维与情感维照常产出；
+/// - 语气维参考取该题人格的基线，取不到基线的题不计分并计入 `tone_failed`。
 pub(super) async fn score_condition(
     condition_id: &str,
     entries: Vec<(usize, RunItemRecord)>,
@@ -275,6 +279,7 @@ pub(super) async fn score_condition(
     index: Option<&ArtifactIndex>,
     embedder: Option<&dyn EmbeddingProvider>,
     judge: Option<&Judge>,
+    tone_references: Option<&BTreeMap<String, String>>,
 ) -> RamariaResult<(ConditionScore, Vec<ScoredEntry>, ConditionUsage)> {
     let questions = entries.len();
     // ---- 答案用量：逐题累加（失败题与未上报用量的题不计） ----
@@ -369,25 +374,36 @@ pub(super) async fn score_condition(
             credibility::apply_conflict(&mut scored_entries[position].item.credibility, &flag);
             judge_tally.absorb_conflict(&flag);
         }
-        // 趟四：语气维（有回复且参考非空；人格骨架缺席的题不参与）
-        let jobs: Vec<(usize, &RunItemRecord)> = scored_entries
+        // 趟四：语气维（有回复且该人格有基线；无基线的题不派发，交由汇总记失败）
+        let jobs: Vec<(usize, &RunItemRecord, &str)> = scored_entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.item.persona.is_some())
-            .map(|(position, _)| (position, &entries[position].1))
+            .filter_map(|(position, entry)| {
+                entry.item.persona.as_ref()?;
+                let record = &entries[position].1;
+                let reference = tone_references?
+                    .get(&record.persona_uid)
+                    .map(String::as_str)
+                    .filter(|reference| !reference.trim().is_empty())?;
+                Some((position, record, reference))
+            })
             .collect();
         let mut results = stream::iter(jobs)
-            .map(|(position, record)| async move {
-                (position, persona::score_tone(judge, record).await)
+            .map(|(position, record, reference)| async move {
+                (
+                    position,
+                    persona::score_tone(judge, record, Some(reference)).await,
+                )
             })
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
             .await;
         results.sort_by_key(|(position, _)| *position);
         for (position, result) in results {
-            let tone = result?;
+            let Some(tone) = result? else { continue };
             if let Some(persona) = scored_entries[position].item.persona.as_mut() {
-                persona.tone = tone;
+                persona.tone = Some(tone);
+                persona.tone_reference = persona::TONE_REFERENCE_PERSONA.to_string();
             }
         }
         // 判分失败只计数：任一分项或判定失败即计入，不中断条件。

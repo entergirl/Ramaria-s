@@ -97,6 +97,12 @@ pub struct RetrievalConfig {
     pub rag_max_memories: u32,
     /// 摘要路 RAG 上下文格式化：单条记忆摘要最大字符数（默认 120）。
     pub rag_max_summary_chars: u32,
+    /// 脉络层字符预算（默认 1600，约 800 token）。
+    ///
+    /// 服务层把该值注入 `PromptConfig.memory_layer_budget_chars`；
+    /// 评测条件的 `max_chars` 覆盖此键，产品与评测同源。
+    /// `LayerBudgetConfig` 仅作 `None` 时的缺省回退，不在产品路径直接取值。
+    pub memory_layer_budget_chars: usize,
     /// 摘要路 Persona-Aware 过滤：user 类型最低 share 阈值（默认 0.3）。
     pub rag_share_threshold_user: f64,
     /// 摘要路 Persona-Aware 过滤：char/anim/oc/hist 类型最低 share 阈值（默认 0.5）。
@@ -145,6 +151,7 @@ impl Default for RetrievalConfig {
             narrative_top_k: 3,
             rag_max_memories: 5,
             rag_max_summary_chars: 120,
+            memory_layer_budget_chars: 1600,
             rag_share_threshold_user: 0.3,
             rag_share_threshold_char: 0.5,
             rag_share_threshold_rama: 0.0,

@@ -67,6 +67,7 @@
     "retrieval.narrative_top_k",
     "retrieval.rag_max_memories",
     "retrieval.rag_max_summary_chars",
+    "retrieval.memory_layer_budget_chars",
     "retrieval.rag_share_threshold_user",
     "retrieval.rag_share_threshold_char",
     "retrieval.rag_share_threshold_rama",

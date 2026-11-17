@@ -102,7 +102,7 @@ fn report_writes_json_and_markdown() {
         artifact.source.items_sha256,
         fixtures::items_digest("fixture-main")
     );
-    assert_eq!(artifact.source.score_schema_version, 3);
+    assert_eq!(artifact.source.score_schema_version, 4);
     assert!(
         matches!(
             &artifact.source.judge,
@@ -570,6 +570,47 @@ fn budget_axis_judges_h4() {
         HypothesisStatus::Partial,
         "结论: {:?}",
         outcome.artifact.hypotheses
+    );
+}
+
+/// 主运行自身含两个预算时，预算轴直接启用，无需额外 `--compare`。
+#[test]
+fn primary_budgets_enable_budget_axis() {
+    let dir = fixtures::temp_dir("budget-primary");
+    let primary = dir.join("main");
+    fixtures::write_run(
+        &primary,
+        &RunSpec {
+            run_id: "budget-primary",
+            judge: true,
+            question_sample: Some(30),
+            conditions: vec![
+                ConditionSpec {
+                    tier: "u1-y1",
+                    pipeline: "layered",
+                    budget: 800,
+                    ratios: alternating(0.1, 0.3, 30),
+                },
+                ConditionSpec {
+                    tier: "u1-y1",
+                    pipeline: "layered",
+                    budget: 1_600,
+                    ratios: alternating(0.3, 0.5, 30),
+                },
+            ],
+            with_score: true,
+            usage: false,
+        },
+    );
+
+    let outcome = run(&dir, &options(&primary)).expect("报告应生成");
+    assert!(
+        outcome
+            .artifact
+            .comparisons
+            .iter()
+            .any(|row| row.id == "u1-y1/layered/b1600-vs-b800"),
+        "主运行自带两个预算时应产出预算轴比较"
     );
 }
 

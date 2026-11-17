@@ -166,6 +166,7 @@ impl Default for MaterialLoadMask {
 ///   空集合 = RAG 未注入/闸门关闭 → 知识卡片不去重（回退既有兜底行为）。
 /// - `knowledge_budget_chars`: 知识块渲染预算（对齐 core `[knowledge].injection_budget_chars`；
 ///   `None` 使用 prompt 层默认预算）。
+/// - `memory_budget_chars`: 脉络层字符预算；`None` 表示回退 `LayerBudgetConfig` 缺省。
 /// - `injection`: 注入层运行时间门（逐层控制 prompt 注入，探针消融专用）。
 /// - `style_enabled`: 表达层风格子系统总开关（`[style].enabled`，主配置而非闸门）。
 ///   关闭时自动风格规则不加载（风格子系统"不统计/不注入"口径），与既有装配行为一致。
@@ -201,6 +202,8 @@ pub struct PromptMaterialInputs<'a> {
     pub rag_covered_labels: &'a [String],
     /// 知识块渲染预算（None = prompt 层默认预算）。
     pub knowledge_budget_chars: Option<usize>,
+    /// 脉络层字符预算（None = 回退 `LayerBudgetConfig` 缺省）。
+    pub memory_budget_chars: Option<usize>,
     /// 注入层运行时间门。
     pub injection: &'a InjectionGate,
     /// 表达层风格子系统总开关（`[style].enabled`）。
@@ -488,6 +491,9 @@ pub async fn load_prompt_material(
             // 知识块渲染预算接线：core [knowledge].injection_budget_chars
             // 默认 800 → Some(800)，与 layers 默认预算一致（行为等价）；显式值生效。
             knowledge_block_max_chars: inputs.knowledge_budget_chars,
+            // 脉络层预算接线：服务层注入 [retrieval].memory_layer_budget_chars；
+            // None 时回退 LayerBudgetConfig 缺省预算。
+            memory_layer_budget_chars: inputs.memory_budget_chars,
             ..Default::default()
         };
         tracing::debug!(

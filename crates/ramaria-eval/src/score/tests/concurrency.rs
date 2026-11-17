@@ -14,10 +14,11 @@ use std::time::Duration;
 use ramaria_core::traits::{LlmProvider, LlmUsage};
 use ramaria_testkit::MockRoutedLlm;
 
+use super::fixtures::{tone_references, write_style_stats};
 use super::{
     CONDITION, conflict_body, observation, points_body, record, refusal_body, temp_dir, write_run,
 };
-use crate::run::{AnswerModelKind, RunItemRecord};
+use crate::run::{AnswerModelKind, RunItemRecord, WORK_DIR};
 use crate::score::{
     JudgeSource, SCORE_FILE, SCORED_FILE, ScoreReport, USAGE_FILE, condition, finish, judge,
     judge::{Judge, JudgeCacheEntry},
@@ -178,6 +179,12 @@ async fn score_once(dir: &Path, concurrency: usize) -> Products {
 #[tokio::test]
 async fn concurrent_scoring_matches_serial_byte_for_byte() {
     let dir = temp_dir("concurrency-equivalent");
+    // 语气维参考取人格基线：工作库里放一行风格规则，六题语气维才会派发。
+    write_style_stats(
+        &dir.join(WORK_DIR).join("u1-m1").join("ramaria.db"),
+        "回复很短，语气随意",
+    )
+    .await;
     write_run(&dir, &records());
 
     let serial = score_once(&dir, 1).await;
@@ -224,9 +231,18 @@ async fn concurrent_usage_sums_every_call_once() {
         let mock = Arc::new(routed_mock_with_usage_seq());
         let judge = judge_with(&mock, &dir, concurrency);
         let entries: Vec<(usize, RunItemRecord)> = records().into_iter().enumerate().collect();
-        condition::score_condition(CONDITION, entries, None, None, None, Some(&judge))
-            .await
-            .expect("条件判分应成功");
+        let references = tone_references();
+        condition::score_condition(
+            CONDITION,
+            entries,
+            None,
+            None,
+            None,
+            Some(&judge),
+            Some(&references),
+        )
+        .await
+        .expect("条件判分应成功");
         let prompt_tokens = judge.usage().prompt_tokens;
         let calls = mock.calls();
         let _ = std::fs::remove_dir_all(&dir);
@@ -256,9 +272,18 @@ async fn concurrency_limit_caps_in_flight_requests() {
         let mock = Arc::new(routed_mock());
         let judge = judge_with(&mock, &dir, concurrency);
         let entries: Vec<(usize, RunItemRecord)> = records().into_iter().enumerate().collect();
-        condition::score_condition(CONDITION, entries, None, None, None, Some(&judge))
-            .await
-            .expect("条件判分应成功");
+        let references = tone_references();
+        condition::score_condition(
+            CONDITION,
+            entries,
+            None,
+            None,
+            None,
+            Some(&judge),
+            Some(&references),
+        )
+        .await
+        .expect("条件判分应成功");
 
         let peak = mock.peak_in_flight();
         assert!(
@@ -282,10 +307,19 @@ async fn concurrent_cache_writes_one_line_per_question() {
     let mock = Arc::new(routed_mock());
     let judge = judge_with(&mock, &dir, 4);
     let entries: Vec<(usize, RunItemRecord)> = records().into_iter().take(2).enumerate().collect();
+    let references = tone_references();
 
-    condition::score_condition(CONDITION, entries, None, None, None, Some(&judge))
-        .await
-        .expect("条件判分应成功");
+    condition::score_condition(
+        CONDITION,
+        entries,
+        None,
+        None,
+        None,
+        Some(&judge),
+        Some(&references),
+    )
+    .await
+    .expect("条件判分应成功");
 
     assert_eq!(mock.calls(), 8, "两题分项各三票 + 语气各一票");
     let body = std::fs::read_to_string(ScoreReport::dir_of(&dir).join(judge::CACHE_FILE))

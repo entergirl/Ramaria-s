@@ -200,6 +200,8 @@ pub(super) async fn execute_item(context: &mut ItemContext<'_>, item: &RunItem) 
             touch: false,
             max_chars: Some(condition.budget_chars),
             preset_context: preset_context.clone(),
+            utt_chunk_chars: (condition.pipeline == Pipeline::FlatRag)
+                .then(|| flat_rag_chunk_chars(condition.budget_chars)),
         };
 
         match engine.chat_answer_eval(request, options).await {
@@ -255,6 +257,16 @@ pub(super) async fn execute_item(context: &mut ItemContext<'_>, item: &RunItem) 
 // 辅助
 // =========================================================
 
+/// flat-rag 条件的固定 chunk 长度：预算的一半（800 → 400、1600 → 800）。
+///
+/// 说明:
+/// - 该管线只注入原文片段，chunk 随档位预算等比缩放（预算一半）；
+/// - 非 flat-rag 管线不受影响（选项为 `None`，仍按整块渲染）；
+/// - 下界取 1，避免零预算产生空 chunk 宽度。
+pub(super) fn flat_rag_chunk_chars(budget_chars: u32) -> usize {
+    (budget_chars / 2).max(1) as usize
+}
+
 /// 错误分类标识（日志与产物排查共用，不写完整错误正文）。
 fn error_kind(error: &RamariaError) -> &'static str {
     match error {
@@ -268,5 +280,18 @@ fn error_kind(error: &RamariaError) -> &'static str {
         RamariaError::Io { .. } => "io",
         RamariaError::Embedding { .. } => "embedding",
         RamariaError::Unsupported { .. } => "unsupported",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// chunk 长度取预算一半：800 → 400、1600 → 800，零预算下界为 1。
+    #[test]
+    fn flat_rag_chunk_chars_halves_budget() {
+        assert_eq!(flat_rag_chunk_chars(800), 400);
+        assert_eq!(flat_rag_chunk_chars(1600), 800);
+        assert_eq!(flat_rag_chunk_chars(0), 1);
     }
 }

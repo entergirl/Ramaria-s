@@ -694,6 +694,7 @@ async fn trace_keeps_output_identical() {
         RecallOptions {
             trace: Some(&mut trace),
             touch: true,
+            ..RecallOptions::default()
         },
     )
     .await;
@@ -752,6 +753,7 @@ async fn trace_records_channels_decay_and_budget() {
         RecallOptions {
             trace: Some(&mut trace),
             touch: true,
+            ..RecallOptions::default()
         },
     )
     .await;
@@ -855,6 +857,7 @@ async fn future_units_dropped_before_fusion() {
         RecallOptions {
             trace: Some(&mut trace),
             touch: true,
+            ..RecallOptions::default()
         },
     )
     .await;
@@ -1042,7 +1045,11 @@ async fn touch_disabled_skips_access_time_write() {
                     now_ms: 2_000,
                     as_of_ms: None,
                 },
-                RecallOptions { trace: None, touch },
+                RecallOptions {
+                    trace: None,
+                    touch,
+                    ..RecallOptions::default()
+                },
             )
             .await
         }

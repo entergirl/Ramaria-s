@@ -87,6 +87,43 @@ fn render_utt_context_skips_blank_blocks() {
     );
 }
 
+// =========================================================
+// utt 定长 chunk（flat-rag 对照）
+// =========================================================
+
+/// 每块按固定字符数切成连续片段，末段可短，多字节字符不被切开。
+#[test]
+fn render_utt_chunks_splits_at_fixed_length() {
+    let hits = vec![utt_hit(1, "char-0001", "一二三😀五", 0.9)];
+    let out = render_utt_chunks(&hits, 2, 100);
+    assert_eq!(out, "一二\n\n三😀\n\n五");
+}
+
+/// 预算尾部允许短前缀：800 档装 400 + 2 + 398，恰好填满。
+#[test]
+fn render_utt_chunks_fills_800_budget_with_prefix_tail() {
+    let hits = vec![utt_hit(1, "char-0001", &"字".repeat(1000), 0.9)];
+    let out = render_utt_chunks(&hits, 400, 800);
+    let segments: Vec<&str> = out.split("\n\n").collect();
+    assert_eq!(segments.len(), 2, "满长片段 + 前缀片段");
+    assert_eq!(segments[0].chars().count(), 400);
+    assert_eq!(segments[1].chars().count(), 398);
+    assert_eq!(out.chars().count(), 800, "预算应被填满");
+    assert!(render_utt_chunks(&hits, 0, 100).is_empty());
+}
+
+/// 1600 档同理：800 + 2 + 798。
+#[test]
+fn render_utt_chunks_fills_1600_budget_with_prefix_tail() {
+    let hits = vec![utt_hit(1, "char-0001", &"字".repeat(2000), 0.9)];
+    let out = render_utt_chunks(&hits, 800, 1600);
+    let segments: Vec<&str> = out.split("\n\n").collect();
+    assert_eq!(segments.len(), 2, "满长片段 + 前缀片段");
+    assert_eq!(segments[0].chars().count(), 800);
+    assert_eq!(segments[1].chars().count(), 798);
+    assert_eq!(out.chars().count(), 1600);
+}
+
 #[test]
 fn assemble_prompt_includes_utt_section_only_when_present() {
     // 无原文片段 → prompt 不含【原文片段】段落（白名单外/未命中）

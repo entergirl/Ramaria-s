@@ -233,6 +233,7 @@ fn manifest_for(
         embedding: ManifestEmbedding {
             fingerprint: "fixture-embedding".to_string(),
             dimension: Some(1024),
+            model_path: None,
         },
         index: ManifestIndex {
             status: "ready".to_string(),

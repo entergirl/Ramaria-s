@@ -7,12 +7,14 @@
 //! - 检索列需要单元证据：库缺失时整列留 null 并记缺项，其余列照常产出
 //! - 判分按矩阵定案：优先 `[judge]`，缺省回退首个答题模型；不可用只记缺项不中断
 //! - 人格三维取该条件工作库的嵌入 provider：缺失时事实维降级为纯关键词
+//! - 语气维参考取工作库的人格基线：工作库缺失或无人格数据时该题语气留空并计失败
 //! - 判分产物只放判分结果，用量单独落 `usage.json`（遥测）；不写时间戳与机器信息，可直接 diff
 
 mod artifact;
 mod artifact_index;
 mod condition;
 mod credibility;
+mod grouping;
 mod judge;
 mod persona;
 mod prepare;
@@ -37,20 +39,21 @@ pub use judge::TemplateHash;
 pub use persona::PersonaScore;
 pub use rubric::{RubricPointScore, RubricScore};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ramaria_core::error::{RamariaError, RamariaResult};
 use ramaria_service::Engine;
 use sha2::{Digest, Sha256};
 
-use crate::run::{ITEMS_FILE, RUN_FILE, RunItemRecord, RunState, WORK_DIR};
+use crate::run::{ITEMS_FILE, RUN_FILE, RunItemRecord, RunState, WORK_DIR, tier_slug};
 
 use crate::run::Pipeline;
 use artifact::{
     MISSING_ARTIFACT, MISSING_CD, MISSING_ITEMS, MISSING_JUDGE, MISSING_PRESET_RECALL,
     MISSING_RUBRIC, MISSING_WORK_DB,
 };
+use grouping::{group_by_condition, last_occurrences};
 use judge::Judge;
 
 /// 运行根默认父目录（相对当前工作目录）。
@@ -180,6 +183,20 @@ async fn finish(
     for (db, ids) in groups {
         let engine = open_work_engine(&db).await?;
         let embedder = engine.as_ref().and_then(|engine| engine.embedding());
+        // 语气维参考取该工作库下的人格基线：同一档位只读一次，逐条件下发。
+        let tone_references = match (&engine, judge.is_some()) {
+            (Some(engine), true) => {
+                let personas: BTreeSet<String> = ids
+                    .iter()
+                    .filter_map(|id| by_condition.get(id))
+                    .flatten()
+                    .map(|(_, record)| record.persona_uid.clone())
+                    .filter(|uid| !uid.is_empty())
+                    .collect();
+                Some(persona::build_tone_references(engine.storage().as_ref(), &personas).await)
+            }
+            _ => None,
+        };
         for id in ids {
             let entries = by_condition.remove(&id).unwrap_or_default();
             let tier = entries.first().map(|(_, record)| record.tier.clone());
@@ -211,6 +228,7 @@ async fn finish(
                 index,
                 embedder.as_deref(),
                 judge.as_ref(),
+                tone_references.as_ref(),
             )
             .await?;
             if engine.is_none() {
@@ -345,47 +363,25 @@ fn read_items(
     Ok((records, digest))
 }
 
-// =========================================================
-// 分组
-// =========================================================
-
-/// 同一复合键只保留最后一行，并按末次出现顺序排列。
-fn last_occurrences(records: Vec<RunItemRecord>) -> Vec<(usize, RunItemRecord)> {
-    let mut latest: HashMap<(String, String), (usize, RunItemRecord)> = HashMap::new();
-    for (index, record) in records.into_iter().enumerate() {
-        let key = (record.condition_id.clone(), record.question_id.clone());
-        latest.insert(key, (index, record));
-    }
-    let mut ordered: BTreeMap<usize, RunItemRecord> = BTreeMap::new();
-    for (index, record) in latest.into_values() {
-        ordered.insert(index, record);
-    }
-    ordered.into_iter().collect()
-}
-
-/// 按条件标识分组，组内保持题目顺序。
-fn group_by_condition(
-    entries: Vec<(usize, RunItemRecord)>,
-) -> BTreeMap<String, Vec<(usize, RunItemRecord)>> {
-    let mut grouped: BTreeMap<String, Vec<(usize, RunItemRecord)>> = BTreeMap::new();
-    for (index, record) in entries {
-        grouped
-            .entry(record.condition_id.clone())
-            .or_default()
-            .push((index, record));
-    }
-    grouped
-}
-
 /// 条件工作库路径（与运行器的工作区口径一致）。
+///
+/// 说明: 条件标识形如 `{tier}/{pipeline}/{budget}/{model_index}`，档位本身可含 `/`，
+/// 因此默认布局从右侧三段解析档位，再按档位目录取库；严格布局用完整标识。
 fn work_db_path(root: &Path, strict: bool, condition_id: &str) -> PathBuf {
     let work = root.join(WORK_DIR);
     if strict {
-        work.join(condition_id.replace('/', "_"))
-            .join(crate::assembly::EVAL_DB_FILE)
-    } else {
-        work.join(crate::assembly::EVAL_DB_FILE)
+        return work
+            .join(condition_id.replace('/', "_"))
+            .join(crate::assembly::EVAL_DB_FILE);
     }
+    let parts: Vec<&str> = condition_id.split('/').collect();
+    let tier = if parts.len() > 3 {
+        parts[..parts.len() - 3].join("/")
+    } else {
+        parts[0].to_string()
+    };
+    work.join(tier_slug(&tier))
+        .join(crate::assembly::EVAL_DB_FILE)
 }
 
 /// 按档位目录加载 artifact 反查表。

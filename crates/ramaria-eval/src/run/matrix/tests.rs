@@ -3,7 +3,7 @@
 //! 设计特点:
 //! - TOML 夹具落到临时文件，覆盖解析、缺省值与路径化报错
 //! - 条件展开按四轴顺序逐一比对标识，并锁定唯一性
-//! - 八种管线的稳定标识、序列化与掩码逐项断言
+//! - 九种管线的稳定标识、序列化与掩码逐项断言
 //! - 校验失败覆盖空轴、零预算、零题限与云端缺项
 
 use std::collections::HashSet;
@@ -426,7 +426,7 @@ fn load_rejects_oracle_pipeline() {
     cleanup(&dir);
 }
 
-/// 八种管线的稳定标识、序列化与反序列化一致。
+/// 九种管线的稳定标识、序列化与反序列化一致。
 #[test]
 fn pipeline_ids_roundtrip() {
     for (pipeline, id, _) in pipeline_cases() {
@@ -438,7 +438,7 @@ fn pipeline_ids_roundtrip() {
     }
 }
 
-/// 八种管线的掩码逐字段匹配变体语义。
+/// 九种管线的掩码逐字段匹配变体语义。
 #[test]
 fn pipeline_masks_match_variants() {
     for (pipeline, id, expected) in pipeline_cases() {
@@ -465,8 +465,9 @@ fn mask_flags(mask: EvalInjectionMask) -> [bool; 9] {
     ]
 }
 
-fn pipeline_cases() -> [(Pipeline, &'static str, [bool; 9]); 8] {
+fn pipeline_cases() -> [(Pipeline, &'static str, [bool; 9]); 9] {
     [
+        (Pipeline::B0, "b0", [false; 9]),
         (Pipeline::Layered, "layered", [true; 9]),
         (
             Pipeline::L1,

@@ -14,7 +14,7 @@ use crate::score::judge::{Judge, JudgeTask, prompt};
 /// 语气维单题评分。
 ///
 /// 字段约定:
-/// - `score`: 1~5 整数分，越高表示语气风格越贴近参考。
+/// - `score`: 1~5 整数分，越高表示语气风格越贴近人格基线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToneScore {
     pub score: u8,
@@ -37,7 +37,7 @@ pub fn tone_system_prompt() -> String {
 /// - `judge`: 判分句柄（走缓存）；
 /// - `question_id` / `condition_id`: 缓存键的复合键部分；
 /// - `question`: 题目原文（只提供语境）；
-/// - `reference`: 参考回复（本题取 gold_answer）；
+/// - `reference`: 该人格的风格基线；
 /// - `reply`: 待评回复。
 ///
 /// 返回:

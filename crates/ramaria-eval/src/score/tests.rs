@@ -3,8 +3,8 @@
 //! 设计特点:
 //! - 检索指标用闭包解析器锁定覆盖率与名次口径，不依赖库
 //! - 判分入口用临时运行根锁定幂等、缺库降级与产物结构
-//! - 用量观测（累加 / 命中率 / 摘要文案）单独放在 usage 子模块
-//! - 夹具直接写 `run.json` / `items.jsonl`，同时覆盖旧版运行状态读取
+//! - 逐题夹具与语气基线夹具集中在本文件，跨用例共用一份口头约定
+//! - 可信度双列、人格三维与用量观测各自放在子模块
 //! - 不读写真实评测产物与用户库
 
 use std::collections::HashSet;
@@ -24,6 +24,7 @@ use serde_json::json;
 use crate::baseline::{ArtifactMap, QrelsScorePoint};
 use crate::run::{ConditionLine, RunItemRecord};
 
+use self::fixtures::{tone_references, write_style_stats};
 use super::artifact::{MISSING_PRESET_RECALL, MISSING_WORK_DB, SCORE_FILE, SCORED_FILE};
 use super::judge::Judge;
 use super::retrieval::{measure_item, measure_units};
@@ -32,7 +33,10 @@ use super::*;
 use crate::run::AnswerModelKind;
 
 mod concurrency;
+mod credibility;
+mod fixtures;
 mod order;
+mod persona;
 mod usage;
 
 // =========================================================
@@ -63,6 +67,7 @@ fn condition_line() -> ConditionLine {
         memory_max_tokens: 512,
         embedding_fingerprint: "embed-fp".to_string(),
         embedding_dimension: Some(512),
+        embedding_model_path: None,
         prompt_template_version: "prompt-v1".to_string(),
         schema_version: 4,
         index_status: "ready".to_string(),
@@ -249,9 +254,35 @@ fn labels(ids: &[&str]) -> Vec<String> {
 }
 
 // =========================================================
-// 检索指标
+// 工作库路径
 // =========================================================
 
+/// 默认布局按档位归组（多段档位整体保留并转义），严格布局用完整条件标识。
+#[test]
+fn work_db_path_groups_by_tier() {
+    let root = Path::new("run");
+
+    assert_eq!(
+        work_db_path(root, false, "u1-y1/layered/800/0"),
+        root.join(WORK_DIR).join("u1-y1").join("ramaria.db")
+    );
+    assert_eq!(
+        work_db_path(root, false, "u1-y1/sub/layered/800/0"),
+        root.join(WORK_DIR).join("u1-y1_sub").join("ramaria.db"),
+        "多段档位取右侧三段之外的全部"
+    );
+    assert_eq!(
+        work_db_path(root, true, "u1-y1/layered/800/0"),
+        root.join(WORK_DIR)
+            .join("u1-y1_layered_800_0")
+            .join("ramaria.db"),
+        "严格模式仍用完整标识"
+    );
+}
+
+// =========================================================
+// 检索指标
+// =========================================================
 /// 全部 gold 都被首个单元覆盖：覆盖率 1、首个命中名次 1。
 #[test]
 fn coverage_counts_full_hits() {
@@ -421,7 +452,7 @@ async fn missing_work_db_degrades_retrieval() {
 #[tokio::test]
 async fn work_db_present_scores_message_retrieval() {
     let dir = temp_dir("with-db");
-    let db = dir.join("work").join("ramaria.db");
+    let db = dir.join("work").join("u1-m1").join("ramaria.db");
     std::fs::create_dir_all(db.parent().expect("工作库应有父目录")).expect("目录应可创建");
     let engine = ramaria_service::Engine::open(&db)
         .await
@@ -595,6 +626,7 @@ async fn artifact_condition_counts_full_hits() {
         Some(&index),
         None,
         None,
+        None,
     )
     .await
     .expect("条件判分应成功");
@@ -635,6 +667,7 @@ async fn artifact_condition_counts_partial_hits() {
         vec![(0, record)],
         Some(source),
         Some(&index),
+        None,
         None,
         None,
     )
@@ -919,11 +952,19 @@ async fn judge_calls_only_cover_matching_categories() {
     ]);
     let judge = judge_for(&mock, &dir);
     let entries = vec![(0, plain), (1, ua), (2, cd)];
+    let references = tone_references();
 
-    let (score, items, usage) =
-        condition::score_condition(CONDITION, entries, None, None, None, Some(&judge))
-            .await
-            .expect("条件判分应成功");
+    let (score, items, usage) = condition::score_condition(
+        CONDITION,
+        entries,
+        None,
+        None,
+        None,
+        Some(&judge),
+        Some(&references),
+    )
+    .await
+    .expect("条件判分应成功");
 
     assert_eq!(mock.chat_calls(), 9, "UA / CD 各三票，语气维每题单票");
     assert!(items[0].item.credibility.ua_judge.is_none());
@@ -950,66 +991,6 @@ async fn judge_calls_only_cover_matching_categories() {
     assert_eq!(usage.judge.prompt_tokens, 0);
     assert_eq!(usage.judge.cache_hit_rate, None, "无 token 时命中率未知");
     assert_eq!(usage.answer.calls, 0, "逐题无用量时不计数");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 人格三维按题计一次：多标签题不重复计入，语气维失败只计数，无回复题不参与。
-#[tokio::test]
-async fn persona_columns_score_once_per_question() {
-    let dir = temp_dir("persona");
-    let mut good = record(
-        "q1",
-        &["m1"],
-        Some("别难过，我理解你，会好的"),
-        Some(observation(&[], &[], &[])),
-    );
-    good.question = "今天被领导批评了，好难过".to_string();
-    good.category = vec![0, 2];
-    good.score_points.clear();
-
-    let mut failed_tone = record(
-        "q2",
-        &["m1"],
-        Some("我知道了"),
-        Some(observation(&[], &[], &[])),
-    );
-    failed_tone.question = "我升职了，太开心了".to_string();
-    failed_tone.score_points.clear();
-
-    write_run(&dir, &[good, failed_tone, failure_record("q3", &["m1"])]);
-
-    let mock = Arc::new(MockLlm::new(""));
-    mock.set_responses(vec![
-        "4".to_string(),
-        "看不出语气".to_string(),
-        "看不出语气".to_string(),
-    ]);
-    let state = super::read_state(&dir).expect("运行状态应可读");
-    let (report, _usage) = super::finish(&dir, state, Vec::new(), Some(judge_for(&mock, &dir)))
-        .await
-        .expect("判分应成功");
-
-    let condition = &report.conditions[0];
-    let persona = condition.persona.as_ref().expect("应有三维汇总");
-    assert_eq!(persona.questions, 2, "无回复的失败题不参与");
-    assert_eq!(persona.tone, Some(4.0), "只算解析成功的一题");
-    assert_eq!(persona.tone_failed, 1);
-    assert_eq!(persona.emotion, Some(0.5), "1.0 与 0.0 的均值");
-    assert_eq!(persona.fact, Some(0.0), "参考仅两字且回复无重叠");
-    assert_eq!(persona.fact_variant, "keyword", "无嵌入时用纯关键词");
-    assert_eq!(mock.chat_calls(), 3, "两题语气单票 + 一次重试");
-
-    let items: Vec<ScoredItem> = std::fs::read_to_string(dir.join(SCORE_DIR).join(SCORED_FILE))
-        .expect("逐题产物应可读")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("逐题行应可解析"))
-        .collect();
-    let first = items[0].persona.as_ref().expect("q1 应有三维结果");
-    assert_eq!(first.tone, Some(4));
-    assert_eq!(first.reference, "gold_answer");
-    assert_eq!(items[1].persona.as_ref().and_then(|item| item.tone), None);
-    assert!(items[2].persona.is_none(), "失败题不参与三维");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1055,6 +1036,7 @@ async fn artifact_precision_counts_hit_units_over_mapped() {
         vec![(0, record)],
         Some(source),
         Some(&index),
+        None,
         None,
         None,
     )
@@ -1123,6 +1105,12 @@ async fn no_judge_leaves_judge_columns_null() {
 #[tokio::test]
 async fn cached_judge_keeps_products_byte_identical() {
     let dir = temp_dir("judge-idempotent");
+    // 语气维参考取人格基线：工作库里放一行风格规则，单票才有来源。
+    write_style_stats(
+        &dir.join(WORK_DIR).join("u1-m1").join("ramaria.db"),
+        "回复很短，语气随意",
+    )
+    .await;
     write_run(&dir, &[two_point_record("q1")]);
     let mock = Arc::new(MockLlm::with_reply(&points_body(&[true, false])));
     mock.set_responses(vec![

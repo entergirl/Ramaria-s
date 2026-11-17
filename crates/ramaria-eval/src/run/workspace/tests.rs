@@ -1,7 +1,7 @@
 //! crates/ramaria-eval/src/run/workspace/tests.rs - Ramaria 评测工作区单元测试
 //!
 //! 设计特点:
-//! - 路径断言覆盖默认与严格两种布局，严格目录名锁定标识替换规则
+//! - 路径断言覆盖按档位与按条件两种布局，严格目录名锁定标识替换规则
 //! - 工作库复制只做首次拷贝，二次调用保留工作库现状
 //! - 配置覆盖逐项断言路径、通道、主动对话、记忆条数与 utt 开关
 //! - 快照写入后可原样解析，临时文件不残留
@@ -44,10 +44,10 @@ fn condition() -> Condition {
     }
 }
 
-fn write_baseline(dir: &Path) -> PathBuf {
+fn write_baseline(dir: &Path, content: &[u8]) -> PathBuf {
     std::fs::create_dir_all(dir).expect("基线目录应可创建");
     let db = dir.join("ramaria.db");
-    std::fs::write(&db, b"baseline").expect("基线库夹具应可写");
+    std::fs::write(&db, content).expect("基线库夹具应可写");
     db
 }
 
@@ -69,16 +69,16 @@ fn new_creates_run_and_work_dirs() {
     cleanup(&dir);
 }
 
-/// 默认布局共用一个库，严格布局按条件标识分目录。
+/// 默认布局按档位分目录，严格布局按条件标识分目录。
 #[test]
-fn work_db_uses_shared_or_condition_path() {
+fn work_db_uses_tier_or_condition_path() {
     let dir = temp_dir("paths");
     let workspace = RunWorkspace::new(dir.clone()).expect("工作区应可创建");
     let condition = condition();
 
     assert_eq!(
         workspace.work_db(&condition, false),
-        dir.join(WORK_DIR).join("ramaria.db")
+        dir.join(WORK_DIR).join("u1-m1").join("ramaria.db")
     );
     assert_eq!(
         workspace.work_db(&condition, true),
@@ -90,6 +90,44 @@ fn work_db_uses_shared_or_condition_path() {
     cleanup(&dir);
 }
 
+/// 不同档位的默认工作库互不复用，各自从对应基线复制。
+#[test]
+fn work_db_is_isolated_per_tier() {
+    let dir = temp_dir("tiers");
+    let workspace = RunWorkspace::new(dir.join("run")).expect("工作区应可创建");
+    let first = condition();
+    let second = Condition {
+        id: "u1-y1/l1-l2/800/0".to_string(),
+        tier: "u1-y1".to_string(),
+        ..condition()
+    };
+
+    assert_ne!(
+        workspace.work_db(&first, false),
+        workspace.work_db(&second, false),
+        "不同档位的工作库路径应不同"
+    );
+
+    let first_db = workspace
+        .prepare_work_db(
+            &first,
+            false,
+            &write_baseline(&dir.join("baseline-a"), b"a"),
+        )
+        .expect("首档复制应成功");
+    let second_db = workspace
+        .prepare_work_db(
+            &second,
+            false,
+            &write_baseline(&dir.join("baseline-b"), b"b"),
+        )
+        .expect("次档复制应成功");
+
+    assert_eq!(std::fs::read(&first_db).expect("首档库应可读"), b"a");
+    assert_eq!(std::fs::read(&second_db).expect("次档库应可读"), b"b");
+    cleanup(&dir);
+}
+
 // =========================================================
 // 工作库复制
 // =========================================================
@@ -98,7 +136,7 @@ fn work_db_uses_shared_or_condition_path() {
 #[test]
 fn prepare_work_db_copies_once() {
     let dir = temp_dir("copy");
-    let baseline = write_baseline(&dir.join("baseline"));
+    let baseline = write_baseline(&dir.join("baseline"), b"baseline");
     let workspace = RunWorkspace::new(dir.join("run")).expect("工作区应可创建");
     let condition = condition();
 
@@ -157,7 +195,7 @@ fn overrides_point_paths_to_work_dir() {
     config.proactive.enabled = true;
     config.utt.enabled = false;
 
-    apply_condition_overrides(&mut config, &work_dir, Pipeline::Layered);
+    apply_condition_overrides(&mut config, &work_dir, &condition());
 
     assert_eq!(config.paths.data_dir, "work-dir");
     assert_eq!(config.paths.config_dir, "work-dir");
@@ -176,6 +214,25 @@ fn overrides_point_paths_to_work_dir() {
     assert!(!config.proactive.enabled);
     assert_eq!(config.retrieval.rag_max_memories, 20);
     assert!(config.utt.enabled);
+    assert_eq!(
+        config.utt.max_block_chars, 1500,
+        "非 flat-rag 保持基线块上限"
+    );
+}
+
+/// flat-rag 的 utt 上限取条件预算，使固定 chunk（预算一半）有足够装载空间。
+#[test]
+fn overrides_flat_rag_takes_condition_budget() {
+    let mut config = RamariaConfig::default();
+    let flat = Condition {
+        pipeline: Pipeline::FlatRag,
+        budget_chars: 800,
+        ..condition()
+    };
+
+    apply_condition_overrides(&mut config, Path::new("work-dir"), &flat);
+
+    assert_eq!(config.utt.max_block_chars, 800);
 }
 
 /// 快照写到指定目录，临时文件不残留，重新解析后逐键一致。
@@ -184,7 +241,7 @@ fn config_snapshot_roundtrips() {
     let dir = temp_dir("snapshot");
     std::fs::create_dir_all(&dir).expect("目录应可创建");
     let mut config = RamariaConfig::default();
-    apply_condition_overrides(&mut config, &dir, Pipeline::Layered);
+    apply_condition_overrides(&mut config, &dir, &condition());
 
     let path = write_condition_config(&dir, &config).expect("写快照应成功");
     assert_eq!(path, dir.join(EVAL_CONFIG_FILE));

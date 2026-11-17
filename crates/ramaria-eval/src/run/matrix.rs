@@ -3,7 +3,7 @@
 //! 设计特点:
 //! - 矩阵按 TOML 声明：四个轴与可选参数显式写全，缺省值只在字段级定义
 //! - 条件标识由档位、管线、预算与模型序号拼成，展开顺序固定且可复现
-//! - 管线枚举固定七种消融形态，掩码只在评测侧做减法，不改变产品默认
+//! - 管线枚举固定九种形态，掩码只在评测侧做减法，不改变产品默认
 //! - 判分模型独立声明：缺省时判分回退首个答题模型，字段口径与答题模型一致
 //! - 题量上限与分层抽样互斥：二选一，均在解析阶段校验
 //! - 解析失败一律返回校验错误，文案带文件路径与字段名
@@ -105,12 +105,15 @@ pub enum AnswerModelKind {
 /// 注入管线组合。
 ///
 /// 状态:
-/// - 八个变体覆盖分层全开、逐层消融、flat-RAG、full-context 与 oracle 预置上下文；
+/// - 九个变体覆盖无记忆基线、分层全开、逐层消融、flat-RAG、full-context 与 oracle 预置上下文；
 /// - `mask()` 只做减法：开启不等于必然注入，配置闸门与检索命中照常生效。
 ///
 /// 说明: `OracleL1` 不出现在矩阵文件里，只由 oracle 子命令在冻结矩阵时替换得到。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pipeline {
+    /// 无记忆基线：九层全关，无预置上下文
+    #[serde(rename = "b0")]
+    B0,
     /// 九层全开（等价产品默认注入面）
     #[serde(rename = "layered")]
     Layered,
@@ -141,6 +144,7 @@ impl Pipeline {
     /// 稳定小写标识（条件标识与产物字段使用）。
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::B0 => "b0",
             Self::Layered => "layered",
             Self::L1 => "l1",
             Self::L1L2 => "l1-l2",
@@ -157,7 +161,8 @@ impl Pipeline {
     /// 返回:
     /// - 记忆四路按变体开关，其余注入层（知识 / 脉络 / 行为 / 风格 / 示例）关闭；
     /// - `Layered` 返回 `EvalInjectionMask::all()`；
-    /// - `FullContext` / `OracleL1` 返回全关掩码（上下文由运行器另行注入）。
+    /// - `B0` / `FullContext` / `OracleL1` 返回全关掩码（`B0` 不注入任何上下文，
+    ///   后两者的上下文由运行器另行注入）。
     pub fn mask(&self) -> EvalInjectionMask {
         match self {
             Self::Layered => EvalInjectionMask::all(),
@@ -166,7 +171,9 @@ impl Pipeline {
             Self::L1L2L3 => memory_mask(true, true, true, false),
             Self::L1L2L3Utt => memory_mask(true, true, true, true),
             Self::FlatRag => memory_mask(false, false, false, true),
-            Self::FullContext | Self::OracleL1 => memory_mask(false, false, false, false),
+            Self::B0 | Self::FullContext | Self::OracleL1 => {
+                memory_mask(false, false, false, false)
+            }
         }
     }
 }
@@ -258,6 +265,7 @@ impl RunMatrix {
     ///
     /// 说明:
     /// - 校验失败返回字段级原因，由 `load` 补上文件路径；
+    /// - `b0` 允许出现在矩阵文件，`oracle-l1` 只由 oracle 子命令在冻结矩阵时生成；
     /// - 不校验语料是否存在、档位产物是否已构建。
     fn validate(&self) -> Result<(), String> {
         let run = &self.run;

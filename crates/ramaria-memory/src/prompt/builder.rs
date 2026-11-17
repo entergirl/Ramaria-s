@@ -44,7 +44,7 @@ use memory::build_memory;
 use role::build_role_layer;
 use style::build_style_layer;
 
-pub use memory::{build_cross_session_narrative, render_utt_context};
+pub use memory::{build_cross_session_narrative, render_utt_chunks, render_utt_context};
 pub use proactive::ProactivePromptContext;
 
 // =========================================================

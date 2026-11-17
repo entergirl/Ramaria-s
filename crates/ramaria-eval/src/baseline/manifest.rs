@@ -99,10 +99,15 @@ pub struct ManifestMemoryModel {
 }
 
 /// 向量模型口径。
+///
+/// 字段约定:
+/// - `model_path`: 构建时向量模型目录；旧清单缺该键为 `None`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManifestEmbedding {
     pub fingerprint: String,
     pub dimension: Option<usize>,
+    #[serde(default)]
+    pub model_path: Option<String>,
 }
 
 /// 检索索引口径。

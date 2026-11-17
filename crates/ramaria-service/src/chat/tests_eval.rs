@@ -366,6 +366,7 @@ async fn chat_send_matches_eval_with_all_layers() {
                 as_of_ms: None,
                 max_chars: None,
                 preset_context: None,
+                utt_chunk_chars: None,
             },
         )
         .await
@@ -577,9 +578,9 @@ async fn preset_context_blank_is_no_context() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 字符预算：记忆上下文按预算截断，原文片段只用剩余额度。
+/// 字符预算：`max_chars` 覆盖脉络层预算，记忆上下文按该预算截断。
 #[tokio::test]
-async fn max_chars_caps_memory_and_utt_injection() {
+async fn max_chars_caps_memory_context() {
     let llm = Arc::new(MockLlm::with_reply(REPLY));
     let (engine, storage, dir) = engine_with_shared_llm(
         "eval-budget",
@@ -604,10 +605,9 @@ async fn max_chars_caps_memory_and_utt_injection() {
         .await
         .expect("评测生成应成功");
     assert!(
-        capped.recall.context_chars + capped.recall.utt_chars <= 10,
-        "注入总量不应超过预算: {} + {}",
-        capped.recall.context_chars,
-        capped.recall.utt_chars
+        capped.recall.context_chars <= 10,
+        "摘要路注入不应超过预算: {}",
+        capped.recall.context_chars
     );
     let sent = llm.last_request().expect("应记录 LLM 请求");
     let injected = sent.memory_context.as_deref().unwrap_or("");

@@ -29,6 +29,7 @@ fn condition_line() -> ConditionLine {
         memory_max_tokens: 0,
         embedding_fingerprint: String::new(),
         embedding_dimension: None,
+        embedding_model_path: None,
         prompt_template_version: String::new(),
         schema_version: 1,
         index_status: "ready".to_string(),

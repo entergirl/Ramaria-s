@@ -11,7 +11,9 @@ use std::sync::Arc;
 use ramaria_core::traits::LlmUsage;
 use ramaria_testkit::MockLlm;
 
+use super::fixtures::write_style_stats;
 use super::{judge_for, observation, points_body, record, temp_dir, two_point_record, write_run};
+use crate::run::WORK_DIR;
 use crate::score::{
     ScoreOptions, ScoreReport, USAGE_ARTIFACT_KIND, USAGE_FILE, USAGE_SCHEMA_VERSION, UsageReport,
     finish, read_state, run,
@@ -98,6 +100,12 @@ async fn usage_sums_answer_tokens_and_renders_two_lines() {
 #[tokio::test]
 async fn rescore_refreshes_usage_without_touching_products() {
     let dir = temp_dir("usage-telemetry");
+    // 语气维参考取人格基线：工作库里放一行风格规则，语气单票才有来源。
+    write_style_stats(
+        &dir.join(WORK_DIR).join("u1-m1").join("ramaria.db"),
+        "回复很短，语气随意",
+    )
+    .await;
     write_run(&dir, &[two_point_record("q1")]);
     let mock = Arc::new(MockLlm::with_reply(&points_body(&[true, false])));
     mock.set_responses(vec![

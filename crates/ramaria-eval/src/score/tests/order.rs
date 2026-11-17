@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ramaria_testkit::MockLlm;
 
+use super::fixtures::tone_references;
 use super::{
     CONDITION, conflict_body, judge_for, observation, points_body, record, refusal_body, temp_dir,
 };
@@ -97,10 +98,18 @@ async fn judge_runs_task_by_task_without_interleaving() {
         (3, plain_b),
         (4, empty_gold),
     ];
-    let (score, items, usage) =
-        condition::score_condition(CONDITION, entries, None, None, None, Some(&judge))
-            .await
-            .expect("条件判分应成功");
+    let references = tone_references();
+    let (score, items, usage) = condition::score_condition(
+        CONDITION,
+        entries,
+        None,
+        None,
+        None,
+        Some(&judge),
+        Some(&references),
+    )
+    .await
+    .expect("条件判分应成功");
 
     let tasks: Vec<&str> = mock
         .requests()
@@ -110,15 +119,15 @@ async fn judge_runs_task_by_task_without_interleaving() {
     let mut expected = vec!["rubric"; 6];
     expected.extend(vec!["unanswerable"; 3]);
     expected.extend(vec!["conflict"; 3]);
-    expected.extend(vec!["tone"; 4]);
+    expected.extend(vec!["tone"; 5]);
     assert_eq!(tasks, expected, "同一任务应连续推进，不出现交错");
 
     assert_eq!(
         mock.chat_calls(),
-        16,
-        "两题分项各三票 + UA 三票 + CD 三票 + 语气四票"
+        17,
+        "两题分项各三票 + UA 三票 + CD 三票 + 语气五票"
     );
-    assert_eq!(usage.judge.calls, 16, "条件用量应等于实际调用次数");
+    assert_eq!(usage.judge.calls, 17, "条件用量应等于实际调用次数");
 
     // ---- 分趟只改调用顺序，逐题结果照旧按下标落位 ----
     assert!(items[0].item.rubric.is_some(), "普通题应产出分项结果");
@@ -148,15 +157,25 @@ async fn judge_runs_task_by_task_without_interleaving() {
             .item
             .persona
             .as_ref()
-            .is_some_and(|persona| persona.tone.is_none()),
-        "参考为空的题不参与语气维"
+            .is_some_and(|persona| persona.fact.is_none()),
+        "空 gold 的题事实维留空"
+    );
+    assert_eq!(
+        items[4]
+            .item
+            .persona
+            .as_ref()
+            .and_then(|persona| persona.tone),
+        Some(4),
+        "语气维只认人格基线，空 gold 不构成派发条件"
     );
 
     assert_eq!(score.rubric.expect("应产出分项汇总").judged, 2);
     let persona = score.persona.expect("应产出三维汇总");
     assert_eq!(persona.questions, 5, "有回复的题都参与三维");
-    assert_eq!(persona.tone, Some(4.0), "四题拿到分值");
-    assert_eq!(persona.tone_failed, 1, "参考为空的题记语气维失败");
+    assert_eq!(persona.tone, Some(4.0), "五题都拿到分值");
+    assert_eq!(persona.tone_failed, 0, "有基线的题都应判出语气分");
+    assert_eq!(persona.tone_reference, "persona_baseline");
     assert_eq!(score.judge_failed, 0);
     assert_eq!(score.credibility.ua_judge.expect("应有 UA 判定").judged, 1);
     assert_eq!(score.credibility.cd_judge.expect("应有 CD 判定").judged, 1);

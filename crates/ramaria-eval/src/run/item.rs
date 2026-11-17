@@ -87,6 +87,8 @@ pub struct RunItemRecord {
 ///
 /// 字段约定:
 /// - 语料与模型口径取自基线清单，索引状态取条件装配后的实测值；
+/// - `embedding_model_path`: 条件实际使用的向量模型目录（运行时值优先，
+///   清单值兜底；旧产物缺该键为 `None`）；
 /// - 设备字段为编译目标与运行时核数，用于解释跨机差异。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConditionLine {
@@ -100,6 +102,8 @@ pub struct ConditionLine {
     pub memory_max_tokens: u32,
     pub embedding_fingerprint: String,
     pub embedding_dimension: Option<usize>,
+    #[serde(default)]
+    pub embedding_model_path: Option<String>,
     pub prompt_template_version: String,
     pub schema_version: i32,
     pub index_status: String,
@@ -114,8 +118,16 @@ impl ConditionLine {
     /// 参数:
     /// - `manifest`: 该条件档位的基线清单；
     /// - `language`: 本次运行的语言标签；
-    /// - `index_status`: 条件装配后实测的索引状态。
-    pub fn from_manifest(manifest: &BaselineManifest, language: &str, index_status: &str) -> Self {
+    /// - `index_status`: 条件装配后实测的索引状态；
+    /// - `embedding_model_path`: 条件实际使用的向量模型目录（无引擎时为 `None`）。
+    ///
+    /// 说明: 向量模型目录运行时值优先，缺失时用清单记录的构建时目录兜底。
+    pub fn from_manifest(
+        manifest: &BaselineManifest,
+        language: &str,
+        index_status: &str,
+        embedding_model_path: Option<&str>,
+    ) -> Self {
         Self {
             corpus_name: manifest.corpus.name.clone(),
             corpus_version: manifest.corpus.version.clone(),
@@ -127,6 +139,9 @@ impl ConditionLine {
             memory_max_tokens: manifest.memory_model.max_tokens,
             embedding_fingerprint: manifest.embedding.fingerprint.clone(),
             embedding_dimension: manifest.embedding.dimension,
+            embedding_model_path: embedding_model_path
+                .map(str::to_string)
+                .or_else(|| manifest.embedding.model_path.clone()),
             prompt_template_version: manifest.pipeline.prompt_template_version.clone(),
             schema_version: manifest.pipeline.schema_version,
             index_status: index_status.to_string(),

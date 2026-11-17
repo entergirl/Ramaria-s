@@ -13,7 +13,8 @@
 //!
 //! 预算规则:
 //! - 行为控制块固定小比例、始终保底（默认 400 字符，`PromptConfig.behavior_block_max_chars` 可调）。
-//! - 脉络独立预算（约 30% 上限，相对 system prompt 预留 token）。
+//! - 脉络独立预算：产品路径由服务层注入 `[retrieval].memory_layer_budget_chars`
+//!   （默认 1600），`LayerBudgetConfig` 仅作缺省回退。
 //! - 超限裁剪顺序：原文块（按相似度从低到高丢整块）→ 桥接（从头部截断、保最近）
 //!   → 相关历史记忆（句子边界截断）→ 脉络摘要（保最近，丢最旧）。
 //!
@@ -102,7 +103,11 @@ impl InjectionBlock {
 // 脉络层预算配置
 // =========================================================
 
-/// 脉络层预算配置（独立预算约 30% 上限）。
+/// 脉络层缺省回退预算。
+///
+/// 产品路径不再直接使用本结构：有效预算由服务层注入
+/// `PromptConfig.memory_layer_budget_chars`（来源 `[retrieval].memory_layer_budget_chars`，
+/// 默认 1600）；仅当该值为 `None` 时回退本结构计算。
 ///
 /// 与 `token_budget::TokenBudgetConfig` 的关系：
 /// - `system_prompt_reserve_tokens` 对齐该结构的同名默认值（1000）。
@@ -126,7 +131,8 @@ impl Default for LayerBudgetConfig {
 }
 
 impl LayerBudgetConfig {
-    /// 计算脉络层字符预算。
+    /// 计算缺省回退的脉络层字符预算（`PromptConfig.memory_layer_budget_chars`
+    /// 为 `None` 时使用）。
     ///
     /// 公式: `reserve_tokens × ratio × 2`（向下取整，至少 1 字符）。
     pub fn budget_chars(&self) -> usize {

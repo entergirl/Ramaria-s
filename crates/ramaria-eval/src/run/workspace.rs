@@ -4,7 +4,7 @@
 //! - 工作区自包含：运行根、工作库与条件快照都落在同一目录树下
 //! - 工作库按需复制：首次从基线拷贝，后续直接复用，供断点续跑
 //! - 条件快照以基线配置为基底，只覆盖路径、通道、调度与注入预算相关项
-//! - 严格模式按条件隔离一份库，默认模式所有条件共用一个工作库
+//! - 严格模式按条件隔离一份库，默认模式每个档位一个工作库
 //! - 快照先写临时文件再改名，中断不会留下半份配置
 
 use std::path::{Path, PathBuf};
@@ -34,9 +34,6 @@ pub const WORK_DIR: &str = "work";
 
 /// 记忆条数上限：预算轴只受字符预算约束。
 const RAG_MAX_MEMORIES: u32 = 20;
-
-/// flat-rag 条件的块级字符预算：允许整块进入上下文，再由请求预算截断。
-const FLAT_RAG_BLOCK_CHARS: u32 = 8_000;
 
 // =========================================================
 // 基线产物
@@ -104,15 +101,17 @@ impl RunWorkspace {
     /// - `strict`: 是否按条件隔离。
     ///
     /// 返回:
-    /// - 默认：`<root>/work/ramaria.db`；
-    /// - 严格：`<root>/work/{slug}/ramaria.db`（条件标识的 `/` 替换为 `_`）。
+    /// - 默认：`<root>/work/{tier}/ramaria.db`（档位标识的 `/` 替换为 `_`），
+    ///   同档条件共享工作库、索引缓存与向量目录，不同档不共享；
+    /// - 严格：`<root>/work/{slug}/ramaria.db`（完整条件标识的 `/` 替换为 `_`）。
     pub fn work_db(&self, condition: &Condition, strict: bool) -> PathBuf {
         let work = self.root.join(WORK_DIR);
         if strict {
             work.join(condition_slug(condition))
                 .join(assembly::EVAL_DB_FILE)
         } else {
-            work.join(assembly::EVAL_DB_FILE)
+            work.join(tier_slug(&condition.tier))
+                .join(assembly::EVAL_DB_FILE)
         }
     }
 
@@ -126,6 +125,8 @@ impl RunWorkspace {
     /// 返回:
     /// - 成功时返回工作库路径；
     /// - 目录创建或复制失败返回 `Io`（文案含源与目标路径）。
+    ///
+    /// 说明: 复用只在同档内成立；换档即换路径，不会读到别档的库。
     pub fn prepare_work_db(
         &self,
         condition: &Condition,
@@ -165,33 +166,53 @@ impl RunWorkspace {
     /// - `baseline`: 基线档位产物路径。
     ///
     /// 返回:
-    /// - 成功时返回已应用答题模型的引擎，以及后端应用报告（来源 / 模型 / 连通性）；
+    /// - 成功时返回已应用答题模型的引擎、后端应用报告（来源 / 模型 / 连通性），
+    ///   以及基线库后端配置里的向量模型目录（空值或读取失败为 `None`）；
     /// - 库复制、配置解析或引擎装配失败返回对应错误。
     ///
     /// 说明:
     /// - 配置以基线快照为基底（携带真实的检索 / 衰减 / 嵌入配置），只覆盖
     ///   路径、通道、主动对话、记忆条数上限与 utt 开关；
     /// - 条件快照写在工作库目录，不写回基线目录；
-    /// - 答题模型经独立后端选项应用，不覆盖嵌入模型路径；
+    /// - 答题模型独立应用，嵌入路径沿用基线库 backend_config：读取在
+    ///   `apply_backend` 之前，独立配置不会清掉基线库的向量路径；
     /// - 后端降级只记日志与报告，不中止条件运行。
     pub async fn open_condition_engine(
         &self,
         condition: &Condition,
         strict: bool,
         baseline: &BaselineProduct,
-    ) -> RamariaResult<(Engine, BackendReport)> {
+    ) -> RamariaResult<(Engine, BackendReport, Option<String>)> {
         let db_path = self.prepare_work_db(condition, strict, &baseline.db)?;
         let work_dir = db_path.parent().ok_or_else(|| {
             RamariaError::validation(format!("工作库缺少父目录: {}", db_path.display()))
         })?;
 
         let mut config = read_baseline_config(&baseline.config)?;
-        apply_condition_overrides(&mut config, work_dir, condition.pipeline);
+        apply_condition_overrides(&mut config, work_dir, condition);
         let snapshot = write_condition_config(work_dir, &config)?;
 
         let engine =
             Engine::open_with(EngineOptions::new(db_path.as_path()).with_config_path(&snapshot))
                 .await?;
+
+        let embedding_model_path = match engine.backend_config().await {
+            Ok(Some(backend)) => backend
+                .embedding_model_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    condition = %condition.id,
+                    error = %error,
+                    "读取基线后端配置失败，嵌入路径按缺失处理"
+                );
+                None
+            }
+        };
 
         let answer = &condition.answer_model;
         let choice = SandboxBackendChoice::Independent {
@@ -201,7 +222,7 @@ impl RunWorkspace {
             },
             base_url: answer.base_url.clone(),
             model_id: answer.model.clone(),
-            embedding_model_path: None,
+            embedding_model_path: embedding_model_path.as_ref().map(PathBuf::from),
         };
         let resolved = resolve_backend(&choice, None).await?;
         let (report, warnings) = apply_backend(&engine, resolved).await;
@@ -213,13 +234,18 @@ impl RunWorkspace {
             model = %report.model,
             "评测条件后端已应用"
         );
-        Ok((engine, report))
+        Ok((engine, report, embedding_model_path))
     }
 }
 
 /// 条件标识转目录名：分隔符 `/` 替换为 `_`。
 fn condition_slug(condition: &Condition) -> String {
     condition.id.replace('/', "_")
+}
+
+/// 档位标识转目录名：分隔符 `/` 替换为 `_`。
+pub(crate) fn tier_slug(tier: &str) -> String {
+    tier.replace('/', "_")
 }
 
 // =========================================================
@@ -244,8 +270,10 @@ fn read_baseline_config(path: &Path) -> RamariaResult<RamariaConfig> {
 /// - 路径全部指向工作库所在目录，与评测装配的"库所在目录即数据根"一致；
 /// - 通道与主动对话关闭，评测进程不外发消息；
 /// - 记忆条数上限放开到 20，让字符预算成为唯一瓶颈；
-/// - utt 通道保持开启，flat-rag 需要它，其余条件由注入掩码控闸门。
-fn apply_condition_overrides(config: &mut RamariaConfig, work_dir: &Path, pipeline: Pipeline) {
+/// - utt 通道保持开启，flat-rag 需要它，其余条件由注入掩码控闸门；
+/// - flat-rag 的 utt 上限取条件预算（chunk 长度取该预算的一半），
+///   否则长块在整块语义下会整块放不下，该条件退化为空注入。
+fn apply_condition_overrides(config: &mut RamariaConfig, work_dir: &Path, condition: &Condition) {
     let data_dir = work_dir.to_string_lossy().into_owned();
     config.paths.data_dir = data_dir.clone();
     config.paths.config_dir = data_dir;
@@ -259,15 +287,13 @@ fn apply_condition_overrides(config: &mut RamariaConfig, work_dir: &Path, pipeli
     config.proactive.enabled = false;
 
     config.retrieval.rag_max_memories = RAG_MAX_MEMORIES;
-    // 检索候选池与条数上限同宽：预算轴只由 max_chars 决定，避免 top_k 先截断。
+    // 检索候选池与条数上限同宽：预算轴由 max_chars 覆盖脉络层预算决定，避免 top_k 先截断。
     config.retrieval.l1_retrieve_top_k = RAG_MAX_MEMORIES;
     config.retrieval.l2_retrieve_top_k = RAG_MAX_MEMORIES;
     config.utt.retrieve_top_k = RAG_MAX_MEMORIES;
     config.utt.enabled = true;
-    // flat-rag 只有原文通道，超预算块整块丢弃会让该条件在长块上完全无注入；
-    // 放开块级预算，由请求的字符预算统一截断。
-    if pipeline == Pipeline::FlatRag {
-        config.utt.max_block_chars = FLAT_RAG_BLOCK_CHARS;
+    if condition.pipeline == Pipeline::FlatRag {
+        config.utt.max_block_chars = condition.budget_chars;
     }
 }
 

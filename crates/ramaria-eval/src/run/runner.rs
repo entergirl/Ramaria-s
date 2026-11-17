@@ -315,11 +315,11 @@ pub(crate) async fn execute(
             items: jobs.len(),
         });
 
-        let (engine, backend) = match workspace
+        let (engine, backend, embedding_model_path) = match workspace
             .open_condition_engine(condition, matrix.run.strict_isolation, &tier.product())
             .await
         {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(error) => {
                 let reason = format!("条件装配失败: {error}");
                 tracing::warn!(condition = %condition.id, error = %error, "评测条件装配失败");
@@ -330,6 +330,7 @@ pub(crate) async fn execute(
                     &tier.manifest,
                     &matrix.run.language,
                     "unavailable",
+                    None,
                 );
                 fail_condition(
                     &mut state,
@@ -384,6 +385,7 @@ pub(crate) async fn execute(
                         &tier.manifest,
                         &matrix.run.language,
                         "unavailable",
+                        None,
                     );
                     fail_condition(
                         &mut state,
@@ -403,8 +405,12 @@ pub(crate) async fn execute(
                 }
             }
         };
-        let line =
-            ConditionLine::from_manifest(&tier.manifest, &matrix.run.language, &index_status);
+        let line = ConditionLine::from_manifest(
+            &tier.manifest,
+            &matrix.run.language,
+            &index_status,
+            embedding_model_path.as_deref(),
+        );
         let effective_model = backend.model_text().to_string();
 
         let work_db = workspace.work_db(condition, matrix.run.strict_isolation);

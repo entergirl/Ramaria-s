@@ -1,7 +1,7 @@
 //! crates/ramaria-eval/src/score/persona/mod.rs - Ramaria 评测人格表达三维
 //!
 //! 设计特点:
-//! - 三维共用一份参考：该题的 gold_answer，产物里记 `reference` 标明来源
+//! - 参考口径分两路：事实维取该题 gold_answer，语气维取人格基线，产物分别标记来源
 //! - 事实维与情感维是确定性规则，无模型也能出分，装配在判分之前；语气维走单票 judge 并可缓存
 //! - 逐题结果落 scored.jsonl 的 persona 列，条件级只收三个均值、口径标记与失败计数
 //! - 三维只作回归线：缺值留空不进主证据，也不单独记缺项
@@ -9,11 +9,13 @@
 
 mod emotion;
 mod fact;
+mod reference;
 mod tone;
 
 #[cfg(test)]
 mod tests;
 
+pub(super) use reference::{TONE_REFERENCE_PERSONA, build_tone_references};
 pub use tone::parse_judge_score;
 
 use ramaria_core::error::RamariaResult;
@@ -24,7 +26,7 @@ use super::artifact::PersonaSummary;
 use super::judge::Judge;
 use crate::run::RunItemRecord;
 
-/// 三个维度统一使用的参考文本标识（写在产物里供读方核对口径）。
+/// 事实维使用的参考文本标识（写在产物里供读方核对口径）。
 pub const PERSONA_REFERENCE: &str = "gold_answer";
 
 // =========================================================
@@ -37,13 +39,21 @@ pub const PERSONA_REFERENCE: &str = "gold_answer";
 /// - `tone`: 语气维 1~5 分；未启用判分或判分失败为 `None`；
 /// - `fact`: 事实维明细；参考为空时为 `None`；
 /// - `emotion`: 情感维明细；有回复即产出；
-/// - `reference`: 参考文本口径标识（`gold_answer`）。
+/// - `reference`: 事实维参考文本口径标识（`gold_answer`）；
+/// - `tone_reference`: 语气维参考口径标识；拿到语气分时为 `persona_baseline`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersonaScore {
     pub tone: Option<u8>,
     pub fact: Option<fact::FactScore>,
     pub emotion: Option<emotion::EmotionScore>,
     pub reference: String,
+    #[serde(default = "default_tone_reference")]
+    pub tone_reference: String,
+}
+
+/// 语气维参考口径的缺省值：旧产物没有该字段时按事实维口径读回。
+fn default_tone_reference() -> String {
+    PERSONA_REFERENCE.to_string()
 }
 
 // =========================================================
@@ -81,27 +91,32 @@ pub async fn score_deterministic(
         fact,
         emotion,
         reference: PERSONA_REFERENCE.to_string(),
+        tone_reference: PERSONA_REFERENCE.to_string(),
     })
 }
 
-/// 判分一题的语气维（单票，参考取 gold_answer）。
+/// 判分一题的语气维（单票，参考取人格基线）。
 ///
 /// 参数:
 /// - `judge`: 判分句柄；
-/// - `record`: 逐题产物（取题目、参考与回复）。
+/// - `record`: 逐题产物（取题目与回复）；
+/// - `reference`: 该人格的风格基线；`None` 或空白表示无基线。
 ///
 /// 返回:
-/// - 参考为空时不比较语气，返回 `None`（不调用模型）；
+/// - 无参考时不比较语气，返回 `None`（不调用模型）；
 /// - 否则返回 1~5 分；模型调用失败或解析不出分值时同样为 `None`；
 /// - 缓存读写失败返回对应错误。
-pub async fn score_tone(judge: &Judge, record: &RunItemRecord) -> RamariaResult<Option<u8>> {
+pub async fn score_tone(
+    judge: &Judge,
+    record: &RunItemRecord,
+    reference: Option<&str>,
+) -> RamariaResult<Option<u8>> {
     let Some(reply) = record.reply.as_deref() else {
         return Ok(None);
     };
-    let reference = record.gold_answer.trim();
-    if reference.is_empty() {
+    let Some(reference) = reference.map(str::trim).filter(|text| !text.is_empty()) else {
         return Ok(None);
-    }
+    };
     let tone = tone::score_tone_item(
         judge,
         &record.question_id,
@@ -124,7 +139,8 @@ pub async fn score_tone(judge: &Judge, record: &RunItemRecord) -> RamariaResult<
 /// - `questions`: 参与三维判分的题数；
 /// - `tone_sum` / `tone_count` 等三组分别记录和与有效题数，均值只在有效题上取；
 /// - `tone_failed`: 语气维启用判分却拿不到分值的题数；
-/// - `fact_variant`: 该条件首个事实维样本的口径，无样本时为空串。
+/// - `fact_variant`: 该条件首个事实维样本的口径，无样本时为空串；
+/// - `tone_reference`: 该条件首个非空语气维参考口径，无样本时为空串。
 #[derive(Debug, Default, Clone)]
 pub struct PersonaSums {
     questions: usize,
@@ -136,6 +152,7 @@ pub struct PersonaSums {
     emotion_sum: f64,
     emotion_count: usize,
     fact_variant: String,
+    tone_reference: String,
 }
 
 impl PersonaSums {
@@ -165,6 +182,9 @@ impl PersonaSums {
             self.emotion_sum += emotion.score;
             self.emotion_count += 1;
         }
+        if self.tone_reference.is_empty() && !score.tone_reference.is_empty() {
+            self.tone_reference = score.tone_reference.clone();
+        }
     }
 
     /// 收口为条件汇总；没有参与三维判分的题时返回 `None`。
@@ -179,6 +199,7 @@ impl PersonaSums {
             emotion: mean(self.emotion_sum, self.emotion_count),
             fact_variant: self.fact_variant.clone(),
             tone_failed: self.tone_failed,
+            tone_reference: self.tone_reference.clone(),
         })
     }
 }

@@ -102,6 +102,7 @@ pub(super) async fn search(
             trace,
             // 产品召回路径刷新访问时间（既有口径）；评测入口经 chat 侧另行传入。
             touch: true,
+            ..RecallOptions::default()
         },
     )
     .await;

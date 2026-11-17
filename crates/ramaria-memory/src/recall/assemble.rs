@@ -67,7 +67,8 @@ pub async fn assemble_recall<R: RetrieverSource + ?Sized, K: KeywordMirrorSource
 /// 参数:
 /// - `input`: 召回输入（依赖句柄 + 生效配置 + 闸门 + 时间基准）；
 /// - `options`: 装配选项；`trace` 为 `Some` 时按阶段写入轨迹，为 `None` 时与 `assemble_recall` 等价；
-///   `touch` 为 `false` 时不刷新命中 L1 的访问时间（不写库、不改动本次排序与分数）。
+///   `touch` 为 `false` 时不刷新命中 L1 的访问时间（不写库、不改动本次排序与分数）；
+///   `utt_chunk_chars` 为 `Some(n)` 时原文片段按固定 `n` 字符切块，`None` 保持整块语义。
 ///
 /// 返回:
 /// - 召回输出；任何降级路径都返回结构完整的输出而非错误（调用方按空值处理）。
@@ -80,7 +81,11 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
     input: RecallInput<'_, R, K>,
     options: RecallOptions<'_>,
 ) -> RecallOutput {
-    let mut trace = options.trace;
+    let RecallOptions {
+        mut trace,
+        touch,
+        utt_chunk_chars,
+    } = options;
     let mut output = RecallOutput::default();
 
     // 查询时钟：评测传 as_of 时同时作为衰减基准与未来过滤线；产品路径回退到 now_ms。
@@ -362,7 +367,7 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
         // 异步更新不阻塞检索：失败仅 warn（本次降级为无访问加成），
         // 成功使近期被检索的 L1 在下次检索中获得保底保留率（recent_boost_floor）。
         // 评测口径关闭 touch：不写库，后续召回看到同一份访问时间（条件间可复现）。
-        if options.touch && !touched_l1_ids.is_empty() {
+        if touch && !touched_l1_ids.is_empty() {
             let ids_for_touch = touched_l1_ids;
             // 访问时间按查询时钟写入：评测时钟不应把访问时间写到未来。
             if let Err(e) = input.storage.touch_l1(&ids_for_touch, clock).await {
@@ -485,7 +490,7 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
         tracing::debug!("无记忆上下文（utt 通道继续）");
     }
 
-    // ---- 6. utt 原文片段渲染（预算裁剪在渲染内完成，不做块内截断） ----
+    // ---- 6. utt 原文片段渲染（预算裁剪在渲染内完成；整块或定长 chunk 两种口径）----
     // 轨迹：生效状态与命中候选先落地，渲染字符数在渲染后回填。
     if let Some(t) = trace.as_deref_mut() {
         t.utt = UttTrace {
@@ -505,10 +510,13 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
     }
 
     if !utt_hits.is_empty() {
-        let rendered = crate::prompt::builder::render_utt_context(
-            &utt_hits,
-            input.utt.max_block_chars as usize,
-        );
+        let budget_chars = input.utt.max_block_chars as usize;
+        let rendered = match utt_chunk_chars {
+            Some(chunk_chars) => {
+                crate::prompt::builder::render_utt_chunks(&utt_hits, chunk_chars, budget_chars)
+            }
+            None => crate::prompt::builder::render_utt_context(&utt_hits, budget_chars),
+        };
         if let Some(t) = trace.as_deref_mut() {
             t.utt.rendered_chars = rendered.chars().count();
         }

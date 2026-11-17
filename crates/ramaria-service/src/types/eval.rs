@@ -93,8 +93,11 @@ impl Default for EvalInjectionMask {
 /// - `as_of_ms`: 查询时钟（Unix 毫秒）；`None` = 以当前时间为衰减基准、不按未来过滤；
 /// - `mask`: 注入层掩码（默认九层全开）；
 /// - `touch`: 召回命中后是否刷新 L1 访问时间（默认 `false`：条件间与续跑可复现）；
-/// - `max_chars`: 记忆类注入的总字符预算（记忆上下文优先，原文片段用剩余预算）；`None` = 不截断；
-/// - `preset_context`: 预置上下文；`Some` 时跳过召回，直接作为记忆上下文注入（评测对照用）。
+/// - `max_chars`: 脉络层（摘要路）字符预算覆盖；原文片段不由此决定（按 `[utt].max_block_chars`
+///   独立裁剪）；`None` = 取 `[retrieval].memory_layer_budget_chars`；
+/// - `preset_context`: 预置上下文；`Some` 时跳过召回，直接作为记忆上下文注入（评测对照用）；
+/// - `utt_chunk_chars`: 评测 flat-rag 的固定 chunk 长度（字符）；`Some(n)` 时原文片段按
+///   `n` 字符切块，`None` = 按整块 utt 渲染。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalChatOptions {
     pub as_of_ms: Option<i64>,
@@ -104,10 +107,12 @@ pub struct EvalChatOptions {
     pub max_chars: Option<u32>,
     #[serde(default)]
     pub preset_context: Option<String>,
+    #[serde(default)]
+    pub utt_chunk_chars: Option<usize>,
 }
 
 impl Default for EvalChatOptions {
-    /// 默认：不指定查询时钟、九层全开、不刷新访问时间、不截断、无预置上下文。
+    /// 默认：不指定查询时钟、九层全开、不刷新访问时间、预算取配置键、无预置上下文、原文整块渲染。
     fn default() -> Self {
         Self {
             as_of_ms: None,
@@ -115,6 +120,7 @@ impl Default for EvalChatOptions {
             touch: false,
             max_chars: None,
             preset_context: None,
+            utt_chunk_chars: None,
         }
     }
 }

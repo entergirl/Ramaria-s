@@ -88,6 +88,7 @@ fn line() -> ConditionLine {
         memory_max_tokens: 0,
         embedding_fingerprint: "fp".to_string(),
         embedding_dimension: None,
+        embedding_model_path: None,
         prompt_template_version: "v1".to_string(),
         schema_version: 4,
         index_status: "ready".to_string(),

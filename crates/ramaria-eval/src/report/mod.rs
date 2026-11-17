@@ -171,13 +171,19 @@ pub fn run(cwd: &Path, options: &ReportOptions) -> RamariaResult<ReportOutcome> 
     runs.extend(oracle.iter());
     runs.extend(compares.iter());
     let pool = compare::build_pool(&runs);
-    let budget_axis = compares.iter().any(|run| {
+    // 预算轴：主运行自身同时含一对预算时直接启用；否则沿用对照运行挂载的旧口径。
+    let primary_has_pair = compare::BUDGET_PAIRS.iter().any(|(left, right)| {
+        primary.items.iter().any(|item| item.budget_chars == *left)
+            && primary.items.iter().any(|item| item.budget_chars == *right)
+    });
+    let compare_has_budget = compares.iter().any(|run| {
         run.items.iter().any(|item| {
             compare::BUDGET_PAIRS
                 .iter()
                 .any(|(left, right)| item.budget_chars == *left || item.budget_chars == *right)
         })
     });
+    let budget_axis = primary_has_pair || compare_has_budget;
     let comparisons =
         compare::build_comparisons(&primary, oracle.as_ref(), &pool, budget_axis, &mut missing);
     let hypotheses = hypotheses::judge(&conditions, &comparisons, &pool);

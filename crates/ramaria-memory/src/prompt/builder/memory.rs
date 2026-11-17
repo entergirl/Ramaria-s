@@ -2,8 +2,9 @@
 //!
 //! 设计特点:
 //! - `build_memory`: 近期对话脉络 + 相关历史记忆 + 原文片段 + 桥接的组装
-//! - 接入脉络层预算分配器，独立预算 ≤ 30%，超限按优先级裁剪
+//! - 接入脉络层预算分配器，预算取 `PromptConfig.memory_layer_budget_chars`，超限按优先级裁剪
 //! - `render_utt_context`: utt 原文片段按相似度降序整块取舍（不做块内截断）
+//! - `render_utt_chunks`: 同一批命中按固定长度切块（flat-rag 对照口径）
 //! - `build_cross_session_narrative`: 近期 L1 摘要串联为话题脉络引导句
 //! - 无 I/O 与 LLM 依赖，纯字符串拼接
 
@@ -23,7 +24,9 @@ use super::{
 ///
 /// v2.0: 从 Block C 从属位置提升为独立 Memory 块。
 /// 接入脉络层预算分配器——
-/// 独立预算 ≤ 30%，超限裁剪顺序：原文块 → 桥接头部 → 相关记忆 → 脉络保最近。
+/// 预算取 `PromptConfig.memory_layer_budget_chars`（服务层注入 `[retrieval]` 配置键，
+/// 默认 1600）；`None` 时回退 `LayerBudgetConfig` 缺省。
+/// 超限裁剪顺序：原文块 → 桥接头部 → 相关记忆 → 脉络保最近。
 ///
 /// 子段落结构:
 /// 1. `## 近期对话脉络` — 最近 1-3 条 L1 摘要的叙事引导句（预算内保最近）
@@ -49,7 +52,8 @@ pub(super) fn build_memory(context: &PromptContext, config: &PromptConfig) -> St
 
     parts.push(MEMORY_SECTION_INTRO.to_string());
 
-    // 脉络层预算分配（独立预算，默认 1000 tokens × 30% × 2 = 600 字符）
+    // 脉络层预算分配：取 PromptConfig.memory_layer_budget_chars
+    // （服务层注入配置键，默认 1600）；None 回退 LayerBudgetConfig 缺省。
     let budget = config
         .memory_layer_budget_chars
         .unwrap_or_else(|| LayerBudgetConfig::default().budget_chars());
@@ -149,6 +153,83 @@ pub fn render_utt_context(hits: &[UttHit], max_block_chars: usize) -> String {
         }
         kept.push(text.to_string());
         used += chars;
+    }
+
+    kept.join("\n\n")
+}
+
+/// 按固定长度切块渲染【原文片段】段落内容（flat-rag 对照口径）。
+///
+/// 职责:
+/// - 把每个命中块的文本切成等长片段，再按命中顺序（即相关性降序）装入预算；
+///   与 [`render_utt_context`] 的整块语义并列，供评测的平铺片段对照使用。
+///
+/// 规则:
+/// - `chunk_chars == 0` 返回空串；
+/// - `hits` 必须按得分降序传入（检索侧保证）；空块跳过；
+/// - 每块 `trim` 后按 Unicode 字符边界切成长度不超过 `chunk_chars` 的连续片段，
+///   最后一段可短于 `chunk_chars`；
+/// - 片段之间以空行（2 字符）分隔，分隔符计入预算；
+/// - 整段放得下就整段装入；放不下时若扣除分隔符仍有剩余空间，装入该片段前缀
+///   作为最后一段并立即结束；剩余空间连分隔符都放不下时直接结束；
+/// - 不做段内省略号。
+///
+/// 说明:
+/// - 固定长度是片段上限，预算尾部允许短前缀，保证预算被填满；
+/// - 定长 chunk 只求对照口径一致，不追求句读完整；产品路径用
+///   [`render_utt_context`] 的整块语义，保持原文引用完整。
+///
+/// 参数:
+/// - `hits`: 检索命中（按得分降序）。
+/// - `chunk_chars`: 单个片段的字符上限（0 表示不注入）。
+/// - `max_block_chars`: 全部片段合计的字符预算上限（分隔符计入）。
+///
+/// 返回:
+/// - 片段序列（空行分隔）；无可用片段时返回空字符串。
+pub fn render_utt_chunks(hits: &[UttHit], chunk_chars: usize, max_block_chars: usize) -> String {
+    if chunk_chars == 0 {
+        return String::new();
+    }
+
+    const SEPARATOR_CHARS: usize = 2;
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    for hit in hits {
+        let text = hit.doc.block_text.trim();
+        if text.is_empty() {
+            continue;
+        }
+
+        // 先收集每个片段的起始字节位（按字符计数，避免在多字节字符中间截断）。
+        let mut offsets = vec![0usize];
+        for (index, (offset, _)) in text.char_indices().enumerate() {
+            if index > 0 && index % chunk_chars == 0 {
+                offsets.push(offset);
+            }
+        }
+        offsets.push(text.len());
+
+        for pair in offsets.windows(2) {
+            let chunk = &text[pair[0]..pair[1]];
+            let chars = chunk.chars().count();
+            let separator = if kept.is_empty() { 0 } else { SEPARATOR_CHARS };
+            if used + separator + chars <= max_block_chars {
+                kept.push(chunk.to_string());
+                used += separator + chars;
+                continue;
+            }
+
+            // 整段放不下：剩余空间扣除分隔符后仍有位置时，装入前缀填满预算。
+            let remaining = max_block_chars - used;
+            if remaining > separator {
+                kept.push(ramaria_core::text::truncate_chars_bare(
+                    chunk,
+                    remaining - separator,
+                ));
+            }
+            return kept.join("\n\n");
+        }
     }
 
     kept.join("\n\n")

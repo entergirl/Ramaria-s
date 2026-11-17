@@ -121,6 +121,9 @@ narrative_top_k = 3
 rag_max_memories = 5
 # 单条记忆摘要的最大字符数
 rag_max_summary_chars = 120
+# 脉络层字符预算（默认 1600，约 800 token）
+# 评测 max_chars 覆盖此键；产品与评测同源
+memory_layer_budget_chars = 1600
 # Persona-Aware 过滤：user 类型最低 share 阈值
 rag_share_threshold_user = 0.3
 # Persona-Aware 过滤：char/anim/oc/hist 类型最低 share 阈值

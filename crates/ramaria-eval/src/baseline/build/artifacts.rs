@@ -331,6 +331,7 @@ fn build_manifest(input: ManifestInput<'_>) -> BaselineManifest {
         embedding: manifest::ManifestEmbedding {
             fingerprint: index.model.clone(),
             dimension: Some(env.dimension),
+            model_path: Some(context.config.embedding_path.to_string_lossy().into_owned()),
         },
         index: manifest::ManifestIndex {
             status: index.status.clone(),

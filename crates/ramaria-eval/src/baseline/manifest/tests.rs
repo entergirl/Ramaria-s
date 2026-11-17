@@ -61,6 +61,7 @@ fn fixture() -> BaselineManifest {
         embedding: ManifestEmbedding {
             fingerprint: "Qwen3-Embedding-0.6B".to_string(),
             dimension: Some(1024),
+            model_path: Some("models/Qwen3-Embedding-0.6B".to_string()),
         },
         index: ManifestIndex {
             status: "ready".to_string(),

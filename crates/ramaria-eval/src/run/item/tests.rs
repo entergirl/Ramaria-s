@@ -72,7 +72,11 @@ fn manifest() -> BaselineManifest {
             "temperature": 0.2,
             "max_tokens": 512
         },
-        "embedding": { "fingerprint": "embed-fp", "dimension": 512 },
+        "embedding": {
+            "fingerprint": "embed-fp",
+            "dimension": 512,
+            "model_path": "models/embed"
+        },
         "index": { "status": "ready", "loaded": 1, "total": 1 },
         "counts": {
             "personas": 1,
@@ -126,7 +130,7 @@ fn condition() -> Condition {
 }
 
 fn line() -> ConditionLine {
-    ConditionLine::from_manifest(&manifest(), "zh", "ready")
+    ConditionLine::from_manifest(&manifest(), "zh", "ready", None)
 }
 
 fn outcome() -> ramaria_service::EvalChatOutcome {
@@ -199,6 +203,7 @@ fn success_record_keeps_all_fields() {
         "memory_max_tokens",
         "embedding_fingerprint",
         "embedding_dimension",
+        "embedding_model_path",
         "prompt_template_version",
         "schema_version",
         "index_status",
@@ -383,7 +388,7 @@ fn failure_record_nulls_result_fields() {
 /// 条件行由清单派生，语言与索引状态取调用方入参。
 #[test]
 fn condition_line_reads_manifest() {
-    let line = ConditionLine::from_manifest(&manifest(), "en", "degraded");
+    let line = ConditionLine::from_manifest(&manifest(), "en", "degraded", None);
 
     assert_eq!(line.corpus_name, "lifebench");
     assert_eq!(line.corpus_version, "2.0");
@@ -395,6 +400,11 @@ fn condition_line_reads_manifest() {
     assert_eq!(line.memory_max_tokens, 512);
     assert_eq!(line.embedding_fingerprint, "embed-fp");
     assert_eq!(line.embedding_dimension, Some(512));
+    assert_eq!(
+        line.embedding_model_path.as_deref(),
+        Some("models/embed"),
+        "无运行时路径时用清单记录兜底"
+    );
     assert_eq!(line.prompt_template_version, "prompt-v1");
     assert_eq!(line.schema_version, 4);
     assert_eq!(line.index_status, "degraded");

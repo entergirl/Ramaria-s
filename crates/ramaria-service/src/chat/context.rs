@@ -86,10 +86,17 @@ pub(crate) async fn step_recall(
     // 预置上下文（full-context 对照）：外部已拼好全量摘要，跳过检索 / 嵌入 / 检索器读写。
     // 判定须在空查询早退之前——该管线的固定问题文本可能被判空，不能当作无召回输入。
     if let Some(preset) = eval.and_then(|options| options.preset_context.as_deref()) {
+        // 有效脉络层预算：评测 max_chars 覆盖配置键，未给时取配置键
         let budget = eval
             .and_then(|options| options.max_chars)
-            .map(|value| value as usize);
-        let (memory_context, _) = clip_memory(Some(preset.to_string()), None, budget);
+            .map(|value| value as usize)
+            .unwrap_or(config.retrieval.memory_layer_budget_chars);
+        let (memory_context, _) = clip_memory(
+            Some(preset.to_string()),
+            None,
+            Some(budget),
+            config.utt.max_block_chars as usize,
+        );
         let observation =
             eval_observation(&[], RecallTrace::default(), memory_context.as_deref(), None);
         return Ok((memory_context, Vec::new(), None, Some(observation)));
@@ -182,6 +189,7 @@ pub(crate) async fn step_recall(
             RecallOptions {
                 trace: Some(&mut trace),
                 touch,
+                utt_chunk_chars: eval.and_then(|options| options.utt_chunk_chars),
             },
         )
         .await
@@ -189,10 +197,12 @@ pub(crate) async fn step_recall(
         assemble_recall(input).await
     };
 
-    // 评测预算：记忆上下文优先占用，原文片段用剩余字符；产品路径不截断。
-    let budget = eval
+    // 注入预算：max_chars 只覆盖脉络层（摘要路）预算，不再决定原文上限；
+    // 原文片段按 [utt].max_block_chars 独立裁剪，产品路径取配置键。
+    let effective_budget = eval
         .and_then(|options| options.max_chars)
-        .map(|value| value as usize);
+        .map(|value| value as usize)
+        .unwrap_or(config.retrieval.memory_layer_budget_chars);
     let RecallOutput {
         memory_context,
         utt_context,
@@ -200,7 +210,12 @@ pub(crate) async fn step_recall(
         doc_labels,
         ..
     } = recall;
-    let (memory_context, utt_context) = clip_memory(memory_context, utt_context, budget);
+    let (memory_context, utt_context) = clip_memory(
+        memory_context,
+        utt_context,
+        Some(effective_budget),
+        config.utt.max_block_chars as usize,
+    );
 
     let observation = traced.then(|| {
         eval_observation(
@@ -220,32 +235,38 @@ pub(crate) async fn step_recall(
     Ok((memory_context, doc_labels, utt_context, observation))
 }
 
-/// 按总字符预算裁剪记忆上下文与原文片段。
+/// 裁剪记忆上下文与原文片段（两条路各自独立预算）。
 ///
 /// 规则:
-/// - `budget = None` 时不截断，只把空白文本归一为 `None`；
-/// - 记忆上下文先占用预算，截断到边界；原文片段使用剩余预算（不足则为空）；
+/// - 空白文本归一为 `None`；
+/// - `memory_context` 仅在 `memory_budget = Some(n)` 时截到 `n` 字符；
+///   `None` 表示不截断（保留产品"不截断"语义）；
+/// - `utt_context` 始终按 `utt_budget` 截断，不从摘要预算里扣剩余；
+///   `utt_budget = 0` 时返回 `None`；
 /// - 按 Unicode 字符边界截断，不拆分 UTF-8。
 fn clip_memory(
     memory_context: Option<String>,
     utt_context: Option<String>,
-    budget: Option<usize>,
+    memory_budget: Option<usize>,
+    utt_budget: usize,
 ) -> (Option<String>, Option<String>) {
-    let clip = |text: Option<String>| text.filter(|value| !value.trim().is_empty());
-    let Some(budget) = budget else {
-        return (clip(memory_context), clip(utt_context));
+    let clip = |text: String| (!text.trim().is_empty()).then_some(text);
+
+    let memory = memory_context
+        .and_then(clip)
+        .map(|text| match memory_budget {
+            Some(budget) => text.chars().take(budget).collect::<String>(),
+            None => text,
+        });
+    let utt = if utt_budget == 0 {
+        None
+    } else {
+        utt_context
+            .and_then(clip)
+            .map(|text| text.chars().take(utt_budget).collect::<String>())
     };
 
-    let memory = clip(memory_context).unwrap_or_default();
-    let memory: String = memory.chars().take(budget).collect();
-    let remaining = budget.saturating_sub(memory.chars().count());
-    let utt = clip(utt_context).unwrap_or_default();
-    let utt: String = utt.chars().take(remaining).collect();
-
-    (
-        (!memory.trim().is_empty()).then_some(memory),
-        (!utt.trim().is_empty()).then_some(utt),
-    )
+    (memory.and_then(clip), utt.and_then(clip))
 }
 
 /// 由召回输出与轨迹组装评测观测（只记分层 / 标识 / 分数与体量，不含记忆原文）。
@@ -590,5 +611,44 @@ fn append_role_immersion_to_first_user(history: &mut [ChatMessage], user_message
             }
             user_message.push_str(ROLE_IMMERSION_DIRECTIVE);
         }
+    }
+}
+
+// =========================================================
+// 单元测试
+// =========================================================
+
+#[cfg(test)]
+mod tests {
+    use super::clip_memory;
+
+    /// 摘要预算只裁摘要路：原文 600 字符不被 800 预算影响。
+    #[test]
+    fn memory_budget_clips_summary_only() {
+        let memory = "摘".repeat(1000);
+        let utt = "原".repeat(600);
+        let (memory, utt) = clip_memory(Some(memory), Some(utt), Some(800), 1500);
+        assert_eq!(memory.map_or(0, |text| text.chars().count()), 800);
+        assert_eq!(utt.map_or(0, |text| text.chars().count()), 600);
+    }
+
+    /// 原文按 utt_budget 独立截断，摘要不受影响。
+    #[test]
+    fn utt_budget_clips_utt_only() {
+        let memory = "摘".repeat(300);
+        let utt = "原".repeat(600);
+        let (memory, utt) = clip_memory(Some(memory), Some(utt), Some(800), 50);
+        assert_eq!(memory.map_or(0, |text| text.chars().count()), 300);
+        assert_eq!(utt.map_or(0, |text| text.chars().count()), 50);
+    }
+
+    /// 摘要预算 None：摘要原样保留，原文仍按 utt_budget 截断。
+    #[test]
+    fn none_memory_budget_keeps_summary() {
+        let memory = "摘".repeat(1200);
+        let utt = "原".repeat(600);
+        let (memory, utt) = clip_memory(Some(memory), Some(utt), None, 200);
+        assert_eq!(memory.map_or(0, |text| text.chars().count()), 1200);
+        assert_eq!(utt.map_or(0, |text| text.chars().count()), 200);
     }
 }
