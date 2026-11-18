@@ -403,6 +403,7 @@ fn full_prompt_all_blocks() {
         style_rule_text: None,       // 默认无自动风格规则（v1.6 语义等价）
         recent_mood: None,           // 默认无近期状态（未开启/无样本/中性）
         proactive_context: None,     // 默认非主动生成
+        memory_units: Vec::new(),    // 默认无结构化记忆候选（走既有脉络层渲染）
     };
     let config = PromptConfig::default();
     let result = assemble_prompt(&ctx, &config);

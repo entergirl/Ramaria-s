@@ -41,9 +41,15 @@ pub struct RetrievalConfig {
     pub l0_window_size: u32,
     /// L0 检索返回条数
     pub l0_retrieve_top_k: u32,
-    /// L1 检索返回条数
+    /// L1 检索返回条数。
+    ///
+    /// `0` = 按脉络层预算与单元均长自动估算（区间 4–20）；
+    /// 显式非 0 值优先，不做估算。
     pub l1_retrieve_top_k: u32,
-    /// L2 检索返回条数
+    /// L2 检索返回条数。
+    ///
+    /// `0` = 按脉络层预算与单元均长自动估算（区间 4–20）；
+    /// 显式非 0 值优先，不做估算。
     pub l2_retrieve_top_k: u32,
     /// 语义相似度过滤阈值（余弦距离，超过此值视为不相关）
     pub similarity_threshold: f64,
@@ -93,7 +99,10 @@ pub struct RetrievalConfig {
     /// 脉络注入的最大条数（v1.7 B4），默认 3。
     #[serde(default = "default_narrative_top_k")]
     pub narrative_top_k: u32,
-    /// 摘要路 RAG 上下文格式化：最大记忆条目数（默认 5）。
+    /// 摘要路 RAG 上下文格式化：最大记忆条目数。
+    ///
+    /// `0` = 跟随分层配额取 `(l1_retrieve_top_k + l2_retrieve_top_k)`
+    /// 并钳制到 4–20；显式非 0 值优先。
     pub rag_max_memories: u32,
     /// 摘要路 RAG 上下文格式化：单条记忆摘要最大字符数（默认 120）。
     pub rag_max_summary_chars: u32,
@@ -129,13 +138,15 @@ impl Default for RetrievalConfig {
     /// 返回:
     /// - 适合轻度聊天场景的 L0/L1/L2 检索规模。
     /// - RRF k=60，BM25 权重 1.0，图谱权重 0.8；图谱与向量通道默认开启。
+    /// - L1/L2 条数与 RAG 条目上限默认 0（自动估算），服务层按脉络层预算与
+    ///   单元均长换算为 4–20 的条数。
     /// - 摘要路 RAG 格式化参数与 memory `RagConfig::default()` 一致（行为等价）。
     fn default() -> Self {
         Self {
             l0_window_size: 3,
             l0_retrieve_top_k: 3,
-            l1_retrieve_top_k: 4,
-            l2_retrieve_top_k: 2,
+            l1_retrieve_top_k: 0,
+            l2_retrieve_top_k: 0,
             similarity_threshold: 0.6,
             rrf_k: 60,
             bm25_weight: 1.0,
@@ -149,7 +160,7 @@ impl Default for RetrievalConfig {
             retrieval_weight_l1: 1.0,
             narrative_weighted: true,
             narrative_top_k: 3,
-            rag_max_memories: 5,
+            rag_max_memories: 0,
             rag_max_summary_chars: 120,
             memory_layer_budget_chars: 1600,
             rag_share_threshold_user: 0.3,

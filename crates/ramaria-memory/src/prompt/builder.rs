@@ -29,6 +29,7 @@
 //! - `prompt::layers`: 四层注入结构与预算分配器
 
 use crate::prompt::layers::{render_behavior_block, render_knowledge_block};
+use crate::prompt::memory_select::MemoryUnit;
 use ramaria_core::config::InjectionSlot;
 use ramaria_core::types::{Persona, PersonaExample, PersonaFact, PersonalityTrait};
 
@@ -40,7 +41,7 @@ mod role;
 mod style;
 
 use context::build_context_block;
-use memory::build_memory;
+use memory::{build_memory, build_memory_layer};
 use role::build_role_layer;
 use style::build_style_layer;
 
@@ -260,6 +261,14 @@ pub struct PromptContext {
 
     /// RAG 记忆上下文文本（Memory 块 [相关历史记忆]，由检索结果格式化传入）
     pub memory_context: Option<String>,
+
+    /// 脉络层结构化候选（L1/L2 召回单元 + 近期脉络单元）。
+    ///
+    /// 字段约定:
+    /// - 空集 = 走既有脉络层预算分配与渲染（逐字段与旧路径一致）；
+    /// - 非空 = 按单位字符收益选择后分流渲染：L1/L2 进 `memory_context`，
+    ///   近期脉络 / 原文片段 / 桥接进系统提示的记忆段。
+    pub memory_units: Vec<MemoryUnit>,
 
     /// 近期 session 摘要（Memory 块 [近期对话脉络]，无条件注入）
     ///

@@ -498,3 +498,132 @@ fn pipeline_cases() -> [(Pipeline, &'static str, [bool; 9]); 9] {
         (Pipeline::OracleL1, "oracle-l1", [false; 9]),
     ]
 }
+
+// =========================================================
+// 折分与配置覆盖
+// =========================================================
+
+/// 折分字段成对声明，解析后原样进入矩阵。
+#[test]
+fn fold_section_parses_with_sample_budget() {
+    let dir = temp_dir("fold-ok");
+    let text = toml_with(
+        "[\"u1-m1\"]",
+        "[\"layered\"]",
+        "[400]",
+        "question_sample = 300\nfold_total = 3\nfold_indices = [0, 1]",
+    );
+    let matrix = load_text(&dir, &text).expect("折分声明应可加载");
+    assert_eq!(matrix.run.fold_total, Some(3));
+    assert_eq!(matrix.run.fold_indices, Some(vec![0, 1]));
+    cleanup(&dir);
+}
+
+/// 折分字段的成对、范围、去重与抽样依赖在校验阶段被拒绝。
+#[test]
+fn fold_section_rejects_invalid_values() {
+    let cases = [
+        (
+            "run.fold_total 与 run.fold_indices 必须同时设置",
+            "question_sample = 300\nfold_total = 3",
+        ),
+        (
+            "run.fold_total 与 run.fold_indices 必须同时设置",
+            "question_sample = 300\nfold_indices = [0]",
+        ),
+        (
+            "run.fold_total 必须大于等于 2",
+            "question_sample = 300\nfold_total = 1\nfold_indices = [0]",
+        ),
+        (
+            "run.fold_indices 不能为空",
+            "question_sample = 300\nfold_total = 3\nfold_indices = []",
+        ),
+        (
+            "run.fold_indices 不能包含重复项",
+            "question_sample = 300\nfold_total = 3\nfold_indices = [0, 0]",
+        ),
+        (
+            "run.fold_indices 每项必须小于 run.fold_total",
+            "question_sample = 300\nfold_total = 3\nfold_indices = [3]",
+        ),
+        (
+            "run.fold_total 需要同时设置 run.question_sample",
+            "fold_total = 3\nfold_indices = [0]",
+        ),
+    ];
+    for (index, (expected, extra)) in cases.iter().enumerate() {
+        let dir = temp_dir(&format!("fold-bad-{index}"));
+        let path = write_matrix(
+            &dir,
+            &toml_with("[\"u1-m1\"]", "[\"layered\"]", "[400]", extra),
+        );
+        let error = RunMatrix::load(&path).expect_err("非法折分声明应报错");
+        assert!(
+            matches!(&error, RamariaError::Validation { .. }),
+            "应为 Validation，实际 {error:?}"
+        );
+        assert!(
+            error.to_string().contains(expected),
+            "文案应含 {expected}，实际 {error}"
+        );
+        cleanup(&dir);
+    }
+}
+
+/// 配置覆盖按点分路径解析，值保持 TOML 类型。
+#[test]
+fn config_overrides_parse_dotted_paths() {
+    let dir = temp_dir("override-ok");
+    let extra = "question_sample = 300\n[run.config_overrides]\n\"retrieval.memory_layer_budget_chars\" = 1200\n\"utt.excerpt_max_chars\" = 200";
+    let matrix = load_text(
+        &dir,
+        &toml_with("[\"u1-m1\"]", "[\"layered\"]", "[400]", extra),
+    )
+    .expect("配置覆盖应可加载");
+    assert_eq!(
+        matrix
+            .run
+            .config_overrides
+            .get("retrieval.memory_layer_budget_chars"),
+        Some(&toml::Value::Integer(1200))
+    );
+    assert_eq!(
+        matrix.run.config_overrides.get("utt.excerpt_max_chars"),
+        Some(&toml::Value::Integer(200))
+    );
+    cleanup(&dir);
+}
+
+/// 空路径、空段与整表覆盖被拒绝，文案带路径。
+#[test]
+fn config_overrides_reject_invalid_paths() {
+    let cases = [
+        (
+            "\n[run.config_overrides]\n\"\" = 1",
+            "run.config_overrides 的路径不能为空",
+        ),
+        (
+            "\n[run.config_overrides]\n\"retrieval.\" = 1",
+            "run.config_overrides 的路径非法",
+        ),
+        (
+            "\n[run.config_overrides.retrieval]\nmemory_layer_budget_chars = 1200",
+            "只接受叶子值",
+        ),
+    ];
+    for (index, (section, expected)) in cases.iter().enumerate() {
+        let dir = temp_dir(&format!("override-bad-{index}"));
+        let extra = format!("question_sample = 300{section}");
+        let path = write_matrix(
+            &dir,
+            &toml_with("[\"u1-m1\"]", "[\"layered\"]", "[400]", &extra),
+        );
+        let error = RunMatrix::load(&path).expect_err("非法覆盖路径应报错");
+        assert!(
+            error.to_string().contains(expected),
+            "文案应含 {expected}，实际 {error}"
+        );
+        cleanup(&dir);
+    }
+}

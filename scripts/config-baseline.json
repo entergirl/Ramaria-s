@@ -123,6 +123,7 @@
     "utt.max_msgs_per_block",
     "utt.retrieve_top_k",
     "utt.max_block_chars",
+    "utt.excerpt_max_chars",
     "utt.persona_kind_whitelist",
     "examples.enabled",
     "examples.max_examples",

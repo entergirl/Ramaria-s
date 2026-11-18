@@ -11,6 +11,10 @@ pub mod builder;
 pub mod example_selector;
 pub mod layer_guard;
 pub mod layers;
+pub mod memory_select;
+
+pub use builder::{BuiltPrompt, assemble_prompt_with_memory};
+pub use memory_select::{MemorySelection, MemoryUnit, MemoryUnitKind, select_memory_units};
 
 /// Prompt 模板版本常量（缓存失效键组成部分）。
 ///
@@ -43,4 +47,4 @@ pub mod layers;
 ///   风格生成器不再描述标点与分行习惯，prompt 文本变更 → 旧缓存自动失效。
 /// - v2.9 递增记录：助手（`Rama`）身份行由写死产品名改为跟随人格注册名
 ///   （`personas.name`，空白时回退产品名），prompt 文本变更 → 旧缓存自动失效。
-pub const PROMPT_TEMPLATE_VERSION: &str = "20261017-v2.9.2";
+pub const PROMPT_TEMPLATE_VERSION: &str = "20261117-v3.2.0";

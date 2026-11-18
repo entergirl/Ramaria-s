@@ -202,7 +202,7 @@ pub(super) async fn prepare_request(
     };
 
     // ---- 6. 记忆召回（配置闸门 × 宿主策略 × 评测层掩码） ----
-    let (memory_context, rag_covered_labels, utt_context, recall_observation) =
+    let (memory_context, rag_covered_labels, utt_context, mut recall_observation, recall_units) =
         step_recall(engine, storage, config, &persona, message, eval).await?;
 
     // ---- 7. 弱反馈检测（交互式；失败只 warn） ----
@@ -245,6 +245,9 @@ pub(super) async fn prepare_request(
         None => MaterialLoadMask::default(),
     };
     let style_enabled = config.style.enabled && eval.is_none_or(|options| options.mask.style);
+    // 脉络层候选：召回单元 + 近期脉络单元，统一贪心选择后分流渲染
+    let mut memory_units = recall_units;
+    memory_units.extend(narrative.recent_units.iter().cloned());
     let inputs = PromptMaterialInputs {
         persona_uid: Some(&persona),
         recent_summaries: &narrative.recent_summaries,
@@ -278,9 +281,35 @@ pub(super) async fn prepare_request(
             None
         },
         material,
+        memory_units: &memory_units,
     };
-    let (system_prompt, memory_context) =
-        step_build_prompt(storage, config, &inputs, memory_context.clone()).await;
+    // 预置上下文只在评测预置场景透传：普通路径不让旧召回文本覆盖新选择
+    let preset_memory_context = if eval.is_some_and(|options| options.preset_context.is_some()) {
+        memory_context.as_deref()
+    } else {
+        None
+    };
+    let (system_prompt, memory_context) = step_build_prompt(
+        storage,
+        config,
+        &inputs,
+        preset_memory_context,
+        memory_context.as_deref(),
+        // 统一注入池上限还受后端上下文窗口四成约束（窗口取能力快照；
+        // 能力快照未声明窗口时传 None，回退配置值而不是把池清零）
+        Some(backend.capability.context_window as usize).filter(|window| *window > 0),
+    )
+    .await;
+
+    // 观测体量按最终注入文本回填（选择后可能与召回原始输出不同；条目与轨迹不变）
+    if let Some(observation) = recall_observation.as_mut() {
+        let text_chars = |text: Option<&str>| text.map_or(0, |value| value.chars().count());
+        let text_tokens = |text: Option<&str>| text.map_or(0, crate::estimate_tokens);
+        observation.context_chars = text_chars(memory_context.as_deref());
+        observation.injected_tokens =
+            text_tokens(memory_context.as_deref()) + text_tokens(utt_context.as_deref());
+        observation.utt_chars = text_chars(utt_context.as_deref());
+    }
 
     // ---- 13. Token 预算与 ChatRequest ----
     let request_id = new_id();

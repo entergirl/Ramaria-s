@@ -84,7 +84,7 @@ pub struct FusedEntryTrace {
 ///
 /// 职责:
 /// - 区分丢弃发生在哪一阶段：`Future` / `FusionCut` / `PersonaMismatch` / `DocMissing` 由检索器记录，
-///   `LayerFiltered` / `PersonaShare` / `MaxMemories` 由召回装配记录。
+///   `LayerFiltered` / `PersonaShare` / `LayerQuota` / `MaxMemories` 由召回装配记录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DropReason {
@@ -94,6 +94,8 @@ pub enum DropReason {
     LayerFiltered,
     /// Persona-Aware share 阈值剔除
     PersonaShare,
+    /// 按层条数配额剔除（L1 / L2 各自配额）
+    LayerQuota,
     /// 条数预算剔除
     MaxMemories,
     /// 文档已不在检索器视图内

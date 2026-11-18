@@ -7,6 +7,7 @@
 //! - 严格模式按条件隔离一份库，默认模式每个档位一个工作库
 //! - 快照先写临时文件再改名，中断不会留下半份配置
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ramaria_core::config::RamariaConfig;
@@ -163,16 +164,18 @@ impl RunWorkspace {
     /// 参数:
     /// - `condition`: 运行条件（管线、预算、答题模型）；
     /// - `strict`: 是否按条件隔离工作库；
-    /// - `baseline`: 基线档位产物路径。
+    /// - `baseline`: 基线档位产物路径；
+    /// - `config_overrides`: 矩阵声明的点分路径覆盖，在固定条件覆盖之后应用。
     ///
     /// 返回:
     /// - 成功时返回已应用答题模型的引擎、后端应用报告（来源 / 模型 / 连通性），
     ///   以及基线库后端配置里的向量模型目录（空值或读取失败为 `None`）；
-    /// - 库复制、配置解析或引擎装配失败返回对应错误。
+    /// - 库复制、配置解析、覆盖应用或引擎装配失败返回对应错误。
     ///
     /// 说明:
     /// - 配置以基线快照为基底（携带真实的检索 / 衰减 / 嵌入配置），只覆盖
     ///   路径、通道、主动对话、记忆条数上限与 utt 开关；
+    /// - 矩阵覆盖最后应用，可把固定值改回调参目标；
     /// - 条件快照写在工作库目录，不写回基线目录；
     /// - 答题模型独立应用，嵌入路径沿用基线库 backend_config：读取在
     ///   `apply_backend` 之前，独立配置不会清掉基线库的向量路径；
@@ -182,6 +185,7 @@ impl RunWorkspace {
         condition: &Condition,
         strict: bool,
         baseline: &BaselineProduct,
+        config_overrides: &BTreeMap<String, toml::Value>,
     ) -> RamariaResult<(Engine, BackendReport, Option<String>)> {
         let db_path = self.prepare_work_db(condition, strict, &baseline.db)?;
         let work_dir = db_path.parent().ok_or_else(|| {
@@ -190,6 +194,7 @@ impl RunWorkspace {
 
         let mut config = read_baseline_config(&baseline.config)?;
         apply_condition_overrides(&mut config, work_dir, condition);
+        apply_config_overrides(&mut config, config_overrides)?;
         let snapshot = write_condition_config(work_dir, &config)?;
 
         let engine =
@@ -295,6 +300,66 @@ fn apply_condition_overrides(config: &mut RamariaConfig, work_dir: &Path, condit
     if condition.pipeline == Pipeline::FlatRag {
         config.utt.max_block_chars = condition.budget_chars;
     }
+}
+
+/// 按矩阵声明的点分路径覆盖配置。
+///
+/// 参数:
+/// - `config`: 已应用固定条件覆盖的配置；
+/// - `overrides`: 路径 → 值；路径必须指向基线配置中已存在的叶子键。
+///
+/// 返回:
+/// - 成功时配置原地替换为覆盖后的结果；空覆盖表不改变配置；
+/// - 路径不存在、路径不是表、类型不匹配返回 `Validation`，文案带路径与原因。
+///
+/// 说明:
+/// - 逐条覆盖并反序列化，错误可归因到具体路径；
+/// - 不做类型强转：字符串给数字字段会按反序列化错误拒绝。
+fn apply_config_overrides(
+    config: &mut RamariaConfig,
+    overrides: &BTreeMap<String, toml::Value>,
+) -> RamariaResult<()> {
+    for (path, value) in overrides {
+        let mut root = toml::Value::try_from(&*config).map_err(|error| RamariaError::Config {
+            context: format!("序列化配置用于覆盖失败: {path}"),
+            source: Some(Box::new(error)),
+            trace_id: None,
+        })?;
+        set_override_path(&mut root, path, value.clone())?;
+        let parsed: RamariaConfig = root.try_into().map_err(|error| {
+            RamariaError::validation(format!("配置覆盖无法应用: {path}: {error}"))
+        })?;
+        *config = parsed;
+    }
+    Ok(())
+}
+
+/// 在 TOML 根表内按点分路径替换一个已有叶子键。
+fn set_override_path(root: &mut toml::Value, path: &str, value: toml::Value) -> RamariaResult<()> {
+    let segments: Vec<&str> = path.split('.').collect();
+    let mut current = root
+        .as_table_mut()
+        .ok_or_else(|| RamariaError::validation(format!("配置覆盖根不是表: {path}")))?;
+    for (index, segment) in segments.iter().enumerate() {
+        if index + 1 == segments.len() {
+            if !current.contains_key(*segment) {
+                return Err(RamariaError::validation(format!(
+                    "配置覆盖路径不存在: {path}"
+                )));
+            }
+            current.insert((*segment).to_string(), value);
+            return Ok(());
+        }
+        let next = current
+            .get_mut(*segment)
+            .ok_or_else(|| RamariaError::validation(format!("配置覆盖路径不存在: {path}")))?;
+        current = next
+            .as_table_mut()
+            .ok_or_else(|| RamariaError::validation(format!("配置覆盖路径不是表: {path}")))?;
+    }
+    Err(RamariaError::validation(format!(
+        "配置覆盖路径非法: {path}"
+    )))
 }
 
 /// 写出条件配置快照（先临时文件再改名）。

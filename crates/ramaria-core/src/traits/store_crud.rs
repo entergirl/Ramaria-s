@@ -431,6 +431,39 @@ pub trait StoreCrud: Send + Sync {
     ///   离线分析/重建路径（L1 摘要、utt 切分、导出等）使用。
     /// - 浏览/展示场景请使用 `list_messages_paginated`（分页），避免超长会话全量回内存。
     async fn list_messages(&self, session_id: Uuid) -> RamariaResult<Vec<Message>>;
+
+    /// 按消息区间加载原文（含起止两端，时间升序）。
+    ///
+    /// 职责:
+    /// - L1 摘要记录了覆盖的消息区间（`start_msg_id` / `end_msg_id`），
+    ///   本方法按该区间取回原文，供注入侧渲染最小原文片段。
+    ///
+    /// 参数:
+    /// - `session_id`: 会话 ID（起止消息须属于该会话）。
+    /// - `start_msg_id`: 区间首条消息 ID。
+    /// - `end_msg_id`: 区间末条消息 ID。
+    ///
+    /// 返回:
+    /// - 区间内消息（时间升序）；起止任一不存在、不属于该会话或起止反序时返回空列表。
+    ///
+    /// 默认实现:
+    /// - 委托 `list_messages` 全量加载后按位置切片（兼容存量实现）；
+    /// - 子 crate（ramaria-storage）覆写为 rowid 区间 SQL，避免整会话回内存。
+    async fn list_messages_between(
+        &self,
+        session_id: Uuid,
+        start_msg_id: Uuid,
+        end_msg_id: Uuid,
+    ) -> RamariaResult<Vec<Message>> {
+        let messages = self.list_messages(session_id).await?;
+        let start = messages.iter().position(|m| m.id == start_msg_id);
+        let end = messages.iter().position(|m| m.id == end_msg_id);
+        match (start, end) {
+            (Some(start), Some(end)) if start <= end => Ok(messages[start..=end].to_vec()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// 全量加载指定 persona 的全部消息。
     ///
     /// 说明:

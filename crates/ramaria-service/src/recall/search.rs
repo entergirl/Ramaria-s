@@ -2,6 +2,7 @@
 //!
 //! 设计特点:
 //! - 记忆层（L1/L2）走共用召回实现 `assemble_recall_with`（与在线管线同一份代码，按需采集轨迹）
+//! - 条数配额随预算联动：0 值按键值语义按候选均长估算，显式非 0 值优先
 //! - 分层装配顺序即注入优先级：行为 > 知识 > 表达 > 脉络 > 画像 > 记忆 > 原文
 //! - 记忆条目按 include 逐层过滤，保证"未请求的分层不出现"
 //! - 预算裁剪：context 按字符边界截断、items 按条数上限截断，均标记 stats.truncated
@@ -12,7 +13,8 @@
 use ramaria_core::error::RamariaResult;
 use ramaria_core::types::now_ms;
 use ramaria_memory::recall::{
-    RecallGates, RecallInput, RecallMemoryLayers, RecallOptions, assemble_recall_with,
+    RecallGates, RecallInput, RecallMemoryLayers, RecallOptions, RetrieverSource,
+    assemble_recall_with,
 };
 use ramaria_memory::trace::RecallTrace;
 
@@ -63,6 +65,23 @@ pub(super) async fn search(
     let config = engine.config();
     let wants = |layer: RecallLayer| include.contains(&layer);
 
+    // 条数配额：按候选单元均长与预算估算（显式非 0 值优先，0 才自动）。
+    // 预算取本次召回上下文字符上限；0 表示未指定，回退脉络层配置键。
+    let memory_budget_chars = if max_chars == 0 {
+        config.retrieval.memory_layer_budget_chars
+    } else {
+        max_chars
+    };
+    let stats = retriever.with_retriever(|retriever| {
+        retriever.map_or_else(Default::default, |retriever| retriever.candidate_stats())
+    });
+    let (retrieval, utt) = ramaria_memory::retriever::resolve_recall_quotas(
+        &config.retrieval,
+        &config.utt,
+        &stats,
+        memory_budget_chars,
+    );
+
     // ---- 记忆层（L1/L2）：与在线管线同一份实现 ----
     let memory_wanted = wants(RecallLayer::L1) || wants(RecallLayer::L2);
     let raw_allowed = wants(RecallLayer::Raw) && policy.allow_raw_text;
@@ -83,9 +102,9 @@ pub(super) async fn search(
             query,
             persona_uid: Some(persona),
             persona_kind,
-            retrieval: &config.retrieval,
+            retrieval: &retrieval,
             decay: &config.decay,
-            utt: &config.utt,
+            utt: &utt,
             gates: RecallGates {
                 memory_rag: memory_wanted,
                 utt: raw_allowed,

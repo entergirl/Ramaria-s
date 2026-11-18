@@ -503,6 +503,72 @@ pub fn render_block_text(
 }
 
 // =========================================================
+// L1 区间原文片段渲染
+// =========================================================
+
+/// 片段行之间的分隔符字符数（换行）。
+const EXCERPT_LINE_SEPARATOR_CHARS: usize = 1;
+
+/// 渲染 L1 命中区间的原文片段（行格式与 utt 块一致）。
+///
+/// 规则:
+/// - 按传入顺序（消息时间升序）逐行累加，行间以换行分隔且分隔符计入预算；
+/// - 整行放得下才保留；放不下的整行跳过并继续看后续更短的行（不截半）；
+/// - 单行本身超过总预算时，按剩余空间截断该行并加省略号后停止；
+/// - `max_chars == 0` 或消息为空时返回空串。
+///
+/// 参数:
+/// - `messages`: 区间内消息（时间升序）。
+/// - `target_uid`: 目标 persona UID（发言人标记判定）。
+/// - `target_name`: 目标 persona 注册名（已解析）。
+/// - `max_chars`: 片段字符上限。
+///
+/// 返回:
+/// - 多行原文片段；无可用行时为空串。
+///
+/// 说明:
+/// - 不写日志、不记录原文：本函数只做字符串拼接。
+pub fn render_message_excerpt(
+    messages: &[Message],
+    target_uid: &str,
+    target_name: &str,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 || messages.is_empty() {
+        return String::new();
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for message in messages {
+        let speaker = speaker_label(message, target_uid, target_name);
+        let time = format_block_time(message.created_at);
+        let line = format!("[{time}] {speaker}: {}", message.content);
+        let chars = line.chars().count();
+        let separator = if lines.is_empty() {
+            0
+        } else {
+            EXCERPT_LINE_SEPARATOR_CHARS
+        };
+        if used + separator + chars <= max_chars {
+            used += separator + chars;
+            lines.push(line);
+            continue;
+        }
+        // 单行本身超过总预算：截到剩余空间后停止；否则跳过该行继续看后续更短的行
+        if chars > max_chars {
+            let remaining = max_chars.saturating_sub(used + separator);
+            if remaining > 0 {
+                lines.push(ramaria_core::text::truncate_chars(&line, remaining));
+            }
+            break;
+        }
+    }
+
+    lines.join("\n")
+}
+
+// =========================================================
 // 单元测试（内存 SQLite，真实 StorageBackend 语义）
 // =========================================================
 

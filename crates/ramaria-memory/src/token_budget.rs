@@ -3,6 +3,7 @@
 //! 设计特点:
 //! - 字符数估算 token 数: 中文 ≈ len/2，英文 ≈ len/4
 //! - 预算分配优先级: System Prompt → RAG 上下文 → 对话历史（新→旧）
+//! - 统一注入池：行为层为固定块始终保留，其余通道与 RAG 按配置顺序整块取舍
 //! - 句子边界截断（。！？\n），不硬切单词或中文字符
 //! - 不引入 tiktoken-rs，保持零外部 tokenizer 依赖
 //! - 纯函数设计，可独立单元测试，零 I/O
@@ -386,26 +387,31 @@ pub struct CoordinatedInjection {
     pub memory_context: Option<String>,
     /// 被整块丢弃的注入通道（低优先先被裁；RAG 被整体丢弃时含 `Rag`）。
     pub dropped: Vec<InjectionSlot>,
-    /// 最终注入总 token（保留注入块 + RAG，≤ `max_injection_tokens`）。
+    /// 池内保留 token（不含固定行为块；≤ `max_injection_tokens`）。
+    pub pool_tokens: usize,
+    /// 最终注入总 token（固定行为块 + 池内保留 + RAG）。
     pub injected_tokens: usize,
     /// 是否对最高优先内容触发过兜底句子截断（单块本身超出总池）。
     pub fallback_truncated: bool,
 }
 
-/// 在 RAG 基座与四层注入之间执行协调预算分配。
+/// 在 RAG 基座与可裁注入块之间执行协调预算分配。
 ///
 /// 语义:
-/// - 预算池 = `config.max_injection_tokens`；参与通道 = `layers`（四层注入块，
-///   已按各自通道内预算渲染）+ `rag`（RAG 摘要，`memory_context` 文本）。
+/// - 预算池 = `config.max_injection_tokens`；参与池的通道 = `layers` 中除行为层
+///   之外的可裁注入块（已按各自通道内预算渲染）+ `rag`（RAG 摘要文本）。
+/// - 行为层是固定块：始终完整保留、不计入池预算、永不进入 `dropped`
+///   （400 字符保底不参与裁剪）。
 /// - 超预算时按 `config.order` 保留高优先通道：**低优先通道整块丢弃**（不做
-///   块内截断，避免破坏语义），直到总注入 ≤ 预算；若最高优先通道单块本身
+///   块内截断，避免破坏语义），直到池内合计 ≤ 预算；若最高优先通道单块本身
 ///   超出总池，则对其做句子边界截断兜底（`fallback_truncated=true`）。
 /// - `config.max_rag_tokens > 0` 时先对 RAG 摘要做独立上限截断，再入总池。
 /// - `config.enabled=false` 时不做任何裁剪（原样保留——协调路径未启用的
 ///   防御，正常由调用方直接走既有路径）。
 ///
 /// 边界处理:
-/// - 预算为 0 / 极小：可裁通道全部丢弃，RAG 清空，不 panic、不产生空占位。
+/// - 预算为 0 / 极小：行为块仍保留，可裁通道全部丢弃，RAG 清空，
+///   不 panic、不产生空占位。
 /// - 各层内容为空（trim 后）或 RAG 为空白：自动跳过，不占预算。
 /// - UTF-8 多字节边界：所有截断经 `ramaria_core::text` 统一字符边界工具，
 ///   不做字节硬切；估算采用 token→char 的保守映射（中文为主 ≈ 2 char/token，
@@ -417,7 +423,7 @@ pub struct CoordinatedInjection {
 /// - `config`: 注入协调预算配置（core `[injection_budget]`）。
 ///
 /// 返回:
-/// - `CoordinatedInjection`：保留项 / RAG / 丢弃统计 / 总注入 token。
+/// - `CoordinatedInjection`：保留项 / RAG / 丢弃统计 / 池内与总注入 token。
 pub fn allocate_injection_budget(
     layers: &[(InjectionSlot, String)],
     rag: Option<&str>,
@@ -431,30 +437,46 @@ pub fn allocate_injection_budget(
         .collect();
     let rag_trimmed = rag.map(str::trim).filter(|s| !s.is_empty());
 
+    // 行为层是固定块：与可裁通道分开，始终保留且不计入池
+    let (fixed_layers, pool_layers): (Vec<_>, Vec<_>) = kept_layers
+        .iter()
+        .cloned()
+        .partition(|(slot, _)| *slot == InjectionSlot::Behavior);
+    let fixed_tokens: usize = fixed_layers
+        .iter()
+        .map(|(_, content)| estimate_tokens(content))
+        .sum();
+
     let mut dropped: Vec<InjectionSlot> = Vec::new();
     let mut fallback_truncated = false;
 
     // 机制关闭 → 原样保留（防御；正常调用方不进入本函数）
     if !config.enabled {
         let rag_tokens = rag_trimmed.map_or(0, estimate_tokens);
-        let layer_tokens: usize = kept_layers.iter().map(|(_, c)| estimate_tokens(c)).sum();
+        let pool_tokens = pool_layers
+            .iter()
+            .map(|(_, content)| estimate_tokens(content))
+            .sum::<usize>()
+            + rag_tokens;
         return CoordinatedInjection {
             memory_context: rag_trimmed.map(|s| s.to_string()),
             kept: kept_layers,
             dropped,
-            injected_tokens: rag_tokens + layer_tokens,
+            pool_tokens,
+            injected_tokens: fixed_tokens + pool_tokens,
             fallback_truncated,
         };
     }
 
     let budget = config.max_injection_tokens;
     if budget == 0 {
-        // 预算 0：全部注入通道丢弃，RAG 清空（固定骨架由上层保留）
+        // 预算 0：行为块保留，可裁通道全部丢弃，RAG 清空（固定骨架由上层保留）
         return CoordinatedInjection {
-            kept: Vec::new(),
+            kept: fixed_layers,
             memory_context: None,
-            dropped: kept_layers.iter().map(|(slot, _)| *slot).collect(),
-            injected_tokens: 0,
+            dropped: pool_layers.iter().map(|(slot, _)| *slot).collect(),
+            pool_tokens: 0,
+            injected_tokens: fixed_tokens,
             fallback_truncated: false,
         };
     }
@@ -472,8 +494,8 @@ pub fn allocate_injection_budget(
         }
     }
 
-    // ② 汇总可协调项（注入块 + RAG），按保留顺序（高优先在前）稳定排序
-    let mut items: Vec<(InjectionSlot, String, usize)> = kept_layers
+    // ② 汇总可协调项（可裁注入块 + RAG），按保留顺序（高优先在前）稳定排序
+    let mut items: Vec<(InjectionSlot, String, usize)> = pool_layers
         .iter()
         .map(|(slot, content)| (*slot, content.clone(), estimate_tokens(content)))
         .collect();
@@ -494,20 +516,20 @@ pub fn allocate_injection_budget(
 
     // ③ 贪心保留：从高优先到低优先依次装入，首个放不下及其后全部丢弃
     let mut remaining = budget;
-    let mut kept: Vec<(InjectionSlot, String)> = Vec::new();
+    let mut kept_pool: Vec<(InjectionSlot, String)> = Vec::new();
     let mut idx = 0usize;
     while idx < items.len() {
         let (slot, content, tokens) = &items[idx];
         if *tokens <= remaining {
-            kept.push((*slot, content.clone()));
+            kept_pool.push((*slot, content.clone()));
             remaining -= *tokens;
             idx += 1;
-        } else if kept.is_empty() {
-            // 最高优先项单块超池：句子边界截断兜底（保证不超预算）
+        } else if kept_pool.is_empty() {
+            // 最高优先项单块超池：句子边界截断兜底（保证池内不超预算）
             let trimmed = trim_text_to_tokens(content, budget);
             fallback_truncated = true;
             if !trimmed.is_empty() {
-                kept.push((*slot, trimmed));
+                kept_pool.push((*slot, trimmed));
             } else {
                 dropped.push(*slot);
             }
@@ -527,27 +549,32 @@ pub fn allocate_injection_budget(
     }
 
     // ④ 拆分 RAG 与注入块结果
-    let mut kept_layers_out: Vec<(InjectionSlot, String)> = Vec::new();
+    let mut kept_pool_layers: Vec<(InjectionSlot, String)> = Vec::new();
     let mut memory_context_out: Option<String> = None;
-    for (slot, content) in kept {
+    for (slot, content) in kept_pool {
         if slot == InjectionSlot::Rag {
             memory_context_out = Some(content);
         } else {
-            kept_layers_out.push((slot, content));
+            kept_pool_layers.push((slot, content));
         }
     }
 
-    let injected_tokens = kept_layers_out
+    let pool_tokens = kept_pool_layers
         .iter()
         .map(|(_, c)| estimate_tokens(c))
         .sum::<usize>()
         + memory_context_out.as_deref().map_or(0, estimate_tokens);
 
+    // 保留项 = 固定行为块（输入顺序）+ 池内保留（优先级顺序）
+    let mut kept = fixed_layers;
+    kept.extend(kept_pool_layers);
+
     CoordinatedInjection {
-        kept: kept_layers_out,
+        kept,
         memory_context: memory_context_out,
         dropped,
-        injected_tokens,
+        pool_tokens,
+        injected_tokens: fixed_tokens + pool_tokens,
         fallback_truncated,
     }
 }

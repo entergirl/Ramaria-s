@@ -156,6 +156,15 @@ impl StoreCrud for SqliteStorage {
     async fn list_messages(&self, session_id: Uuid) -> RamariaResult<Vec<Message>> {
         repo::messages::list_by_session(&self.pool, session_id).await
     }
+    /// 覆写为 rowid 区间 SQL（起止端点缺失或跨会话时为空）。
+    async fn list_messages_between(
+        &self,
+        session_id: Uuid,
+        start_msg_id: Uuid,
+        end_msg_id: Uuid,
+    ) -> RamariaResult<Vec<Message>> {
+        repo::messages::list_between(&self.pool, session_id, start_msg_id, end_msg_id).await
+    }
     /// 覆写为按 id 精确查询（单行）。
     async fn get_message(&self, id: Uuid) -> RamariaResult<Option<Message>> {
         repo::messages::get(&self.pool, id).await

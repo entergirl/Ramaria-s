@@ -304,7 +304,7 @@ fn keep_high_score_blocks(text: &str, max_chars: usize) -> String {
 ///
 /// 返回:
 /// - 尾部截取文本（带 `…` 前缀）。
-fn take_tail(text: &str, max_chars: usize) -> String {
+pub(crate) fn take_tail(text: &str, max_chars: usize) -> String {
     // 防御：预算为 0 时直接返回空（不产生 `…` 占位）
     if max_chars == 0 {
         return String::new();

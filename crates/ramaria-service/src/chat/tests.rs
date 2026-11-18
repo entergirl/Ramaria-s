@@ -26,6 +26,9 @@ use ramaria_core::types::{
     AppState, AttachmentStatus, BackendConfig, InboundAttachmentKind, Message, MessageAttachment,
     MessageRole, MessageSource, PrivacyConsent, now_ms,
 };
+use ramaria_memory::chat::{
+    MaterialLoadMask, PromptMaterialInputs, RecentStateConfig, SegmentStyle,
+};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -1104,6 +1107,75 @@ async fn channel_reply_skips_persist_on_empty_reply() {
         .await
         .expect("查询消息应成功");
     assert!(messages.is_empty(), "空回复不应落库");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plain 降级路径的召回文本回退：无 persona 时仍使用本次召回文本注入。
+#[tokio::test]
+async fn plain_prompt_falls_back_to_recalled_memory_context() {
+    let (_engine, storage, dir) = engine_with_db("chat-plain-fallback").await;
+    let config = RamariaConfig::default();
+    let summaries: Vec<String> = Vec::new();
+    let labels: Vec<String> = Vec::new();
+    let inputs = PromptMaterialInputs {
+        persona_uid: Some(DEFAULT_PERSONA_UID),
+        recent_summaries: &summaries,
+        last_active_at: None,
+        utt_context: None,
+        bridge_context: None,
+        behavior_decision: None,
+        examples: Vec::new(),
+        max_examples: config.examples.max_examples as usize,
+        knowledge_facts: Vec::new(),
+        rag_covered_labels: &labels,
+        knowledge_budget_chars: None,
+        memory_budget_chars: Some(config.retrieval.memory_layer_budget_chars),
+        injection: &config.injection,
+        style_enabled: config.style.enabled,
+        rag_text: None,
+        layer_dedup: &config.layer_dedup,
+        segment_style: SegmentStyle::Pipe,
+        group_conversation: false,
+        recent_state: RecentStateConfig::default(),
+        proactive: None,
+        material: MaterialLoadMask::default(),
+        memory_units: &[],
+    };
+
+    let (prompt, memory_context) = super::context::step_build_prompt(
+        storage.as_ref(),
+        &config,
+        &inputs,
+        None,
+        Some("旧召回文本"),
+        None,
+    )
+    .await;
+    assert!(
+        prompt.contains("你是 Ramaria"),
+        "无 persona 应走 Plain 降级"
+    );
+    assert_eq!(
+        memory_context.as_deref(),
+        Some("旧召回文本"),
+        "Plain 路径应回退到本次召回文本"
+    );
+
+    let (_, preset_context) = super::context::step_build_prompt(
+        storage.as_ref(),
+        &config,
+        &inputs,
+        Some("预置上下文"),
+        Some("旧召回文本"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        preset_context.as_deref(),
+        Some("预置上下文"),
+        "预设上下文应优先于召回回退"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

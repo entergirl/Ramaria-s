@@ -9,6 +9,7 @@
 //! - 解析失败一律返回校验错误，文案带文件路径与字段名
 //! - 只描述数据，不装配引擎、不读取语料
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ramaria_core::error::{RamariaError, RamariaResult};
@@ -48,6 +49,8 @@ pub struct RunMatrix {
 /// - `budgets`: 注入预算（字符），每项大于 0；
 /// - `question_limit`: 每档题集截断上限，`None` 表示不限；
 /// - `question_sample`: 每档分层抽样题数，`None` 表示不抽样；与 `question_limit` 互斥；
+/// - `fold_total` / `fold_indices`: 折分总数与本次运行折号，二者同进同退，需配合抽样使用；
+/// - `config_overrides`: 按点分路径覆盖本条件的配置键，键必须存在于基线配置；
 /// - `strict_isolation`: 是否按条件复制基线库；
 /// - `retry_limit`: 单题失败重试次数，允许 0。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +64,12 @@ pub struct RunSection {
     pub question_limit: Option<usize>,
     #[serde(default)]
     pub question_sample: Option<usize>,
+    #[serde(default)]
+    pub fold_total: Option<u32>,
+    #[serde(default)]
+    pub fold_indices: Option<Vec<u32>>,
+    #[serde(default)]
+    pub config_overrides: BTreeMap<String, toml::Value>,
     #[serde(default)]
     pub strict_isolation: bool,
     #[serde(default = "default_retry_limit")]
@@ -295,6 +304,8 @@ impl RunMatrix {
         if run.question_sample.is_some() && run.question_limit.is_some() {
             return Err("run.question_sample 与 run.question_limit 不能同时设置".to_string());
         }
+        validate_folds(run)?;
+        validate_config_overrides(&run.config_overrides)?;
         for (index, answer_model) in self.answer_models.iter().enumerate() {
             if answer_model.kind != AnswerModelKind::Cloud {
                 continue;
@@ -318,6 +329,57 @@ impl RunMatrix {
         }
         Ok(())
     }
+}
+
+/// 折分字段的成对与取值范围校验。
+fn validate_folds(run: &RunSection) -> Result<(), String> {
+    match (run.fold_total, run.fold_indices.as_deref()) {
+        (None, None) => Ok(()),
+        (None, Some(_)) | (Some(_), None) => {
+            Err("run.fold_total 与 run.fold_indices 必须同时设置".to_string())
+        }
+        (Some(total), Some(indices)) => {
+            if total < 2 {
+                return Err("run.fold_total 必须大于等于 2".to_string());
+            }
+            if indices.is_empty() {
+                return Err("run.fold_indices 不能为空".to_string());
+            }
+            let mut unique = indices.to_vec();
+            unique.sort_unstable();
+            unique.dedup();
+            if unique.len() != indices.len() {
+                return Err("run.fold_indices 不能包含重复项".to_string());
+            }
+            if let Some(index) = indices.iter().find(|index| **index >= total) {
+                return Err(format!(
+                    "run.fold_indices 每项必须小于 run.fold_total（{index} >= {total}）"
+                ));
+            }
+            if run.question_sample.is_none() {
+                return Err("run.fold_total 需要同时设置 run.question_sample".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 配置覆盖键的路径校验：非空、无空段、只接受叶子值。
+fn validate_config_overrides(overrides: &BTreeMap<String, toml::Value>) -> Result<(), String> {
+    for (path, value) in overrides {
+        if path.trim().is_empty() {
+            return Err("run.config_overrides 的路径不能为空".to_string());
+        }
+        if path.split('.').any(|segment| segment.trim().is_empty()) {
+            return Err(format!("run.config_overrides 的路径非法: {path}"));
+        }
+        if value.is_table() {
+            return Err(format!(
+                "run.config_overrides 只接受叶子值，请改用点分路径: {path}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// serde 缺省：重试次数。

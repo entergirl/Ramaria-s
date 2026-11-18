@@ -65,6 +65,15 @@ fn picked(report: &TierSample, sample_key: &str, category: &str) -> usize {
 }
 
 fn matrix_with_sample(per_tier: usize) -> RunMatrix {
+    matrix_with_folds(per_tier, None, None)
+}
+
+/// 带折分声明的抽样矩阵。
+fn matrix_with_folds(
+    per_tier: usize,
+    fold_total: Option<u32>,
+    fold_indices: Option<Vec<u32>>,
+) -> RunMatrix {
     RunMatrix {
         run: RunSection {
             corpus: "lifebench".to_string(),
@@ -74,6 +83,9 @@ fn matrix_with_sample(per_tier: usize) -> RunMatrix {
             budgets: vec![400],
             question_limit: None,
             question_sample: Some(per_tier),
+            fold_total,
+            fold_indices,
+            config_overrides: Default::default(),
             strict_isolation: false,
             retry_limit: 0,
         },
@@ -166,7 +178,7 @@ fn allocation_keeps_every_stratum_and_favors_large_layers() {
     rows.extend(rows_of("B", 20, &[1]));
     rows.extend(rows_of("C", 1, &[2]));
 
-    let (indices, report) = sample_tier("u1-m1", &rows, 12);
+    let (indices, report) = sample_tier("u1-m1", &rows, 12, None);
 
     assert_eq!(report.total, 121);
     assert_eq!(report.selected, 12);
@@ -196,7 +208,7 @@ fn rare_stratum_is_always_selected() {
     rows.push(row("UA", "UA_qa_rare", &[7]));
     assert_eq!(rows.len(), 3380);
 
-    let (_, report) = sample_tier("u10", &rows, 300);
+    let (_, report) = sample_tier("u10", &rows, 300, None);
 
     assert_eq!(report.selected, 300);
     assert_eq!(report.strata.len(), 12);
@@ -211,8 +223,8 @@ fn sampling_is_deterministic() {
     rows.extend(rows_of("C", 15, &[2]));
     rows.push(row("A", "A_multi", &[0, 3]));
 
-    let first = sample_tier("u1-q1", &rows, 7);
-    let second = sample_tier("u1-q1", &rows, 7);
+    let first = sample_tier("u1-q1", &rows, 7, None);
+    let second = sample_tier("u1-q1", &rows, 7, None);
 
     assert_eq!(first.0, second.0);
     assert_eq!(first.1, second.1);
@@ -228,7 +240,7 @@ fn multi_label_categories_form_their_own_stratum() {
         row("B", "q4", &[3]),
     ];
 
-    let (_, report) = sample_tier("u1", &rows, 4);
+    let (_, report) = sample_tier("u1", &rows, 4, None);
 
     assert_eq!(report.strata.len(), 3);
     let multi = report
@@ -249,7 +261,7 @@ fn budget_boundaries_select_all_or_top_strata() {
     rows.extend(rows_of("B", 3, &[0]));
     rows.extend(rows_of("C", 1, &[0]));
 
-    let (indices, report) = sample_tier("u1", &rows, 9);
+    let (indices, report) = sample_tier("u1", &rows, 9, None);
     assert_eq!(indices, (0..9).collect::<Vec<usize>>());
     assert!(
         report
@@ -258,7 +270,7 @@ fn budget_boundaries_select_all_or_top_strata() {
             .all(|stratum| stratum.picked == stratum.size)
     );
 
-    let (indices, report) = sample_tier("u1", &rows, 2);
+    let (indices, report) = sample_tier("u1", &rows, 2, None);
     assert_eq!(indices.len(), 2);
     assert_eq!(picked(&report, "A", "0"), 1);
     assert_eq!(picked(&report, "B", "0"), 1);
@@ -280,11 +292,14 @@ fn sample_report_roundtrips_with_trailing_newline() {
     );
 
     let rows = rows_of("A", 5, &[0]);
-    let (_, tier) = sample_tier("u1-m1", &rows, 2);
+    let (_, tier) = sample_tier("u1-m1", &rows, 2, None);
     let report = SampleReport {
         artifact_kind: SAMPLE_ARTIFACT_KIND.to_string(),
         schema_version: SAMPLE_SCHEMA_VERSION,
-        spec: SampleSpec { per_tier: 2 },
+        spec: SampleSpec {
+            per_tier: 2,
+            fold_total: None,
+        },
         tiers: vec![tier],
     };
     let path = write(&dir, &report).expect("抽样记录应可写");
@@ -302,7 +317,7 @@ fn sample_report_roundtrips_with_trailing_newline() {
 fn reuse_keeps_same_questions_and_rejects_mismatch() {
     let original = rows_of("A", 10, &[0]);
     let mut rows = original.clone();
-    let first = apply_tier("u1-m1", &mut rows, 4, None).expect("首次抽样应成功");
+    let first = apply_tier("u1-m1", &mut rows, 4, None, None).expect("首次抽样应成功");
     assert_eq!(first.selected, 4);
     assert_eq!(rows.len(), 4);
     assert_eq!(
@@ -313,12 +328,22 @@ fn reuse_keeps_same_questions_and_rejects_mismatch() {
     );
 
     let mut reused = original.clone();
-    let second = apply_tier("u1-m1", &mut reused, 4, Some(&first)).expect("续跑应复用记录");
+    let second = apply_tier("u1-m1", &mut reused, 4, None, Some(&first)).expect("续跑应复用记录");
     assert_eq!(second.question_ids, first.question_ids);
     assert_eq!(reused.len(), 4);
 
-    let error = check_spec(SampleSpec { per_tier: 4 }, SampleSpec { per_tier: 5 })
-        .expect_err("规格变化应报错");
+    let error = check_spec(
+        SampleSpec {
+            per_tier: 4,
+            fold_total: None,
+        },
+        SampleSpec {
+            per_tier: 5,
+            fold_total: None,
+        },
+        Path::new("sample.json"),
+    )
+    .expect_err("规格变化应报错");
     assert!(
         matches!(&error, RamariaError::Validation { .. }),
         "应为 Validation，实际 {error:?}"
@@ -329,7 +354,7 @@ fn reuse_keeps_same_questions_and_rejects_mismatch() {
     );
 
     let mut grown = rows_of("A", 11, &[0]);
-    let error = apply_tier("u1-m1", &mut grown, 4, Some(&first)).expect_err("题数变化应报错");
+    let error = apply_tier("u1-m1", &mut grown, 4, None, Some(&first)).expect_err("题数变化应报错");
     assert!(
         error.to_string().contains("记录 10 / 当前 11"),
         "文案应含题数对比，实际 {error}"
@@ -339,7 +364,8 @@ fn reuse_keeps_same_questions_and_rejects_mismatch() {
     tampered.question_ids.push("A_qa9999".to_string());
     tampered.selected += 1;
     let mut rows = original.clone();
-    let error = apply_tier("u1-m1", &mut rows, 4, Some(&tampered)).expect_err("题号缺失应报错");
+    let error =
+        apply_tier("u1-m1", &mut rows, 4, None, Some(&tampered)).expect_err("题号缺失应报错");
     assert!(
         matches!(&error, RamariaError::Validation { .. }),
         "应为 Validation，实际 {error:?}"
@@ -399,5 +425,123 @@ fn apply_writes_and_reuses_sample_file() {
         error.to_string().contains("既有 2 / 当前 3"),
         "文案应含规格对比，实际 {error}"
     );
+    cleanup(&dir);
+}
+
+// =========================================================
+// 折分
+// =========================================================
+
+/// 300 题三折按选中顺序均分，折号逐题循环。
+#[test]
+fn folds_split_selected_questions_by_position() {
+    let rows = rows_of("A", 300, &[0]);
+
+    let (indices, report) = sample_tier("u10-y1", &rows, 300, Some(3));
+
+    assert_eq!(indices.len(), 300);
+    assert_eq!(report.folds.len(), 300, "折号应与题号等长");
+    for (position, fold) in report.folds.iter().enumerate() {
+        assert_eq!(
+            *fold,
+            (position % 3) as u32,
+            "第 {position} 题折号应为位置取模"
+        );
+    }
+    let counts = [0, 1, 2].map(|fold| report.folds.iter().filter(|value| **value == fold).count());
+    assert_eq!(counts, [100, 100, 100], "三折应各 100 题");
+}
+
+/// 声明折号时运行题集只保留选中折，sample.json 仍记录全量抽样。
+#[test]
+fn fold_indices_filter_run_set_and_keep_full_record() {
+    let dir = temp_dir("folds");
+    let tier_dir = write_tier(&dir, "u1-m1", &rows_of("A", 6, &[0]));
+    let matrix = matrix_with_folds(6, Some(3), Some(vec![0, 1]));
+
+    let mut tiers = vec![BaselineTier::load(&tier_dir).expect("档位应可加载")];
+    let first = apply(&matrix, &dir, &mut tiers).expect("按折过滤应成功");
+    let report = first.report.expect("首跑应返回待写报告");
+    assert_eq!(
+        report.tiers[0].question_ids.len(),
+        6,
+        "记录应保留全部抽中题"
+    );
+    assert_eq!(report.tiers[0].folds.len(), 6, "记录应保留全部折号");
+    assert_eq!(tiers[0].rows.len(), 4, "折 0 与折 1 共 4 题");
+    assert!(
+        first
+            .lines
+            .iter()
+            .any(|line| line == "档位 u1-m1: 运行折 [0, 1] -> 4/6"),
+        "提示行应含运行折与保留数，实际 {:?}",
+        first.lines
+    );
+
+    write(&dir, &report).expect("抽样记录应可写");
+    let mut tiers = vec![BaselineTier::load(&tier_dir).expect("档位应可加载")];
+    let second = apply(&matrix, &dir, &mut tiers).expect("续跑应成功");
+    assert!(second.report.is_none(), "续跑不应重写记录");
+    assert_eq!(tiers[0].rows.len(), 4, "续跑应复用同一折题集");
+    assert_eq!(second.lines, first.lines);
+    cleanup(&dir);
+}
+
+/// 既有记录没有折分总数时，与当前折分声明不一致要报错并提示删除记录。
+#[test]
+fn old_sample_record_without_folds_is_rejected() {
+    let dir = temp_dir("folds-old");
+    let tier_dir = write_tier(&dir, "u1-m1", &rows_of("A", 6, &[0]));
+    let (_, tier) = sample_tier("u1-m1", &rows_of("A", 6, &[0]), 2, None);
+    let report = SampleReport {
+        artifact_kind: SAMPLE_ARTIFACT_KIND.to_string(),
+        schema_version: SAMPLE_SCHEMA_VERSION,
+        spec: SampleSpec {
+            per_tier: 2,
+            fold_total: None,
+        },
+        tiers: vec![tier],
+    };
+    write(&dir, &report).expect("抽样记录应可写");
+
+    let matrix = matrix_with_folds(2, Some(3), Some(vec![0]));
+    let mut tiers = vec![BaselineTier::load(&tier_dir).expect("档位应可加载")];
+    let error = apply(&matrix, &dir, &mut tiers).expect_err("折分规格变化应报错");
+    assert!(
+        matches!(&error, RamariaError::Validation { .. }),
+        "应为 Validation，实际 {error:?}"
+    );
+    assert!(
+        error.to_string().contains("fold_total 既有 none / 当前 3"),
+        "文案应含折分对比，实际 {error}"
+    );
+    assert!(
+        error.to_string().contains("sample.json"),
+        "文案应提示删除记录，实际 {error}"
+    );
+    cleanup(&dir);
+}
+
+/// 不分折时记录形态不变：折号为空且可原样往返。
+#[test]
+fn fold_total_none_keeps_old_record_shape() {
+    let dir = temp_dir("folds-none");
+    std::fs::create_dir_all(&dir).expect("临时目录应可创建");
+    let rows = rows_of("A", 7, &[0]);
+    let (_, tier) = sample_tier("u1", &rows, 5, None);
+    assert!(tier.folds.is_empty(), "不分折不写折号");
+
+    let report = SampleReport {
+        artifact_kind: SAMPLE_ARTIFACT_KIND.to_string(),
+        schema_version: SAMPLE_SCHEMA_VERSION,
+        spec: SampleSpec {
+            per_tier: 5,
+            fold_total: None,
+        },
+        tiers: vec![tier],
+    };
+    write(&dir, &report).expect("抽样记录应可写");
+    let loaded = load(&dir).expect("抽样记录应可读").expect("记录应存在");
+    assert_eq!(loaded, report);
     cleanup(&dir);
 }

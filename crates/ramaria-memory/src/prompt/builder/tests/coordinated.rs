@@ -89,7 +89,11 @@ fn render_prompt_parts_joins_identically_to_assemble() {
 fn coordinated_disabled_matches_plain_assemble() {
     let ctx = behavior_hit_ctx();
     let config = PromptConfig::default();
-    let budget = ramaria_core::config::InjectionBudgetConfig::default(); // enabled=false
+    // 显式关闭：与普通装配逐字段等价（默认已启用统一注入池）
+    let budget = ramaria_core::config::InjectionBudgetConfig {
+        enabled: false,
+        ..Default::default()
+    };
     let rag = "用户上次提到喜欢猫。";
     let out = assemble_prompt_coordinated(&ctx, &config, &budget, Some(rag));
     assert_eq!(out.system_prompt, assemble_prompt(&ctx, &config));
@@ -99,6 +103,10 @@ fn coordinated_disabled_matches_plain_assemble() {
         "关闭时 RAG 原样保留"
     );
     assert!(out.dropped.is_empty());
+    assert!(
+        out.pool_tokens >= crate::token_budget::estimate_tokens(rag),
+        "关闭时池统计含 RAG 且不做裁剪"
+    );
 }
 
 /// 协调预算开启：总池超限时低优先整块丢弃，system_prompt 不再含被丢段落。
@@ -106,7 +114,7 @@ fn coordinated_disabled_matches_plain_assemble() {
 fn coordinated_drops_low_priority_layer_blocks() {
     let ctx = behavior_hit_ctx();
     let config = PromptConfig::default();
-    // 极小池只保留固定骨架能放下的最高优先注入块；memory(脉络) 先被整块丢弃
+    // 极小池：行为块为固定块仍完整保留，脉络块先被整块丢弃
     let budget = ramaria_core::config::InjectionBudgetConfig {
         enabled: true,
         max_injection_tokens: 2,
@@ -121,17 +129,45 @@ fn coordinated_drops_low_priority_layer_blocks() {
     assert!(out.system_prompt.contains("## 底线"));
     assert!(out.system_prompt.contains("# 角色（行为层）"));
     assert!(out.system_prompt.contains("# 当前时间"));
+    // 行为层是固定块：极小预算下仍完整保留
+    assert!(
+        out.system_prompt.contains("## 行为规则"),
+        "行为块不参与池裁剪: {}",
+        out.system_prompt
+    );
     // 脉络块被整块丢弃（无段落标题与子段）
     assert!(
         !out.system_prompt.contains("# 记忆（脉络层）"),
         "脉络块被丢: {}",
         out.system_prompt
     );
+    assert!(out.pool_tokens <= 2, "池内注入 ≤ 预算: {}", out.pool_tokens);
+}
+
+/// 4k 窗口：生效池上限为窗口四成，大 RAG + 大层也不越界。
+#[test]
+fn coordinated_pool_capped_by_window_share() {
+    let ctx = behavior_hit_ctx();
+    let config = PromptConfig::default();
+    let mut budget = ramaria_core::config::InjectionBudgetConfig::default();
+    assert!(budget.enabled, "默认启用统一注入池");
+    budget.max_injection_tokens = budget.effective_max_injection_tokens(4096);
+    assert_eq!(budget.max_injection_tokens, 1638, "4096 × 2 / 5");
+
+    // 大 RAG（约 2000 token）超出窗口四成，触发兜底截断
+    let rag = "用户提到喜欢猫并准备搬家。".repeat(320);
     assert!(
-        out.injected_tokens <= 2,
-        "总注入 ≤ 预算: {}",
-        out.injected_tokens
+        crate::token_budget::estimate_tokens(&rag) > 1638,
+        "构造应超出生效池上限"
     );
+    let out = assemble_prompt_coordinated(&ctx, &config, &budget, Some(&rag));
+    assert!(
+        out.pool_tokens <= 1638,
+        "池内注入 {} > 窗口四成",
+        out.pool_tokens
+    );
+    assert!(out.system_prompt.contains("## 行为规则"), "行为块保留");
+    assert!(out.system_prompt.contains("# 当前时间"), "骨架保留");
 }
 
 /// 协调预算开启且 RAG 被保留：memory_context 返回协调后的 RAG，system_prompt 含注入。

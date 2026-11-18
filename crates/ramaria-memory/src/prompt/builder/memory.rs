@@ -1,14 +1,16 @@
 //! crates/ramaria-memory/src/prompt/builder/memory.rs - 记忆层（脉络层）构建
 //!
 //! 设计特点:
-//! - `build_memory`: 近期对话脉络 + 相关历史记忆 + 原文片段 + 桥接的组装
-//! - 接入脉络层预算分配器，预算取 `PromptConfig.memory_layer_budget_chars`，超限按优先级裁剪
-//! - `render_utt_context`: utt 原文片段按相似度降序整块取舍（不做块内截断）
-//! - `render_utt_chunks`: 同一批命中按固定长度切块（flat-rag 对照口径）
+//! - `build_memory_layer`: 返回（系统提示记忆段, `ChatRequest.memory_context`）两路结果
+//! - 有结构化候选时按单位字符收益统一选择：L1/L2 进 `memory_context`，脉络/原文/桥接进系统提示
+//! - 原文子段优先渲染 L1 区间片段（独立候选），无片段入选时回退 utt 话语块
+//! - 无候选时走既有预算分配与渲染（逐字段与旧路径一致，含相关记忆子段与占位）
+//! - 原文片段按相似度降序整块取舍（跳过放不下的块，不做块内截断）；桥接保最近
 //! - `build_cross_session_narrative`: 近期 L1 摘要串联为话题脉络引导句
 //! - 无 I/O 与 LLM 依赖，纯字符串拼接
 
-use crate::prompt::layers::{LayerBudgetConfig, allocate_memory_layer_budget};
+use crate::prompt::layers::{LayerBudgetConfig, allocate_memory_layer_budget, take_tail};
+use crate::prompt::memory_select::{MemoryUnit, MemoryUnitKind, select_memory_units};
 use crate::retriever::UttHit;
 
 use super::{
@@ -16,16 +18,43 @@ use super::{
     RAG_PLACEHOLDER, UTT_LEAD,
 };
 
+/// utt 块间分隔符（空行，2 字符）。
+const UTT_BLOCK_SEPARATOR: &str = "\n\n";
+
 // =========================================================
 // Memory 块: 记忆上下文（最高优先级）
 // =========================================================
 
-/// 组装记忆层块：近期对话脉络 + 相关历史记忆 + 原文片段 + 桥接（`# 记忆（脉络层）`）。
+/// 组装记忆层块的系统提示段（丢弃 `memory_context` 通道，供普通装配调用）。
+pub(super) fn build_memory(context: &PromptContext, config: &PromptConfig) -> String {
+    build_memory_layer(context, config).0
+}
+
+/// 组装记忆层：返回（系统提示的记忆段, `ChatRequest.memory_context`）。
 ///
-/// v2.0: 从 Block C 从属位置提升为独立 Memory 块。
-/// 接入脉络层预算分配器——
-/// 预算取 `PromptConfig.memory_layer_budget_chars`（服务层注入 `[retrieval]` 配置键，
-/// 默认 1600）；`None` 时回退 `LayerBudgetConfig` 缺省。
+/// 路径分流:
+/// - `context.memory_units` 为空 → 既有路径：预算分配器按固定顺序裁剪，
+///   RAG 摘要渲染在系统提示的 `## 相关历史记忆` 子段（返回值第二项恒为 None）。
+/// - 非空 → 选择路径：L1/L2 与近期脉络统一贪心选择，召回类渲染为
+///   `[相关记忆]` 文本单独注入，系统提示只承载脉络/原文/桥接。
+///
+/// 返回:
+/// - 第一项为系统提示的记忆段（无可注入内容时为空串，由装配器跳过）；
+/// - 第二项为 `ChatRequest.memory_context`（仅选择路径产生）。
+pub(super) fn build_memory_layer(
+    context: &PromptContext,
+    config: &PromptConfig,
+) -> (String, Option<String>) {
+    if context.memory_units.is_empty() {
+        return (build_memory_legacy(context, config), None);
+    }
+    build_memory_selected(context, config)
+}
+
+/// 既有路径：固定顺序裁剪 + 相关历史记忆子段（含占位）。
+///
+/// 接入脉络层预算分配器——预算取 `PromptConfig.memory_layer_budget_chars`
+/// （服务层注入 `[retrieval]` 配置键，默认 1600）；`None` 时回退 `LayerBudgetConfig` 缺省。
 /// 超限裁剪顺序：原文块 → 桥接头部 → 相关记忆 → 脉络保最近。
 ///
 /// 子段落结构:
@@ -38,7 +67,7 @@ use super::{
 /// - `config.include_narrative` / `include_memory_rag` / `include_utt` /
 ///   `include_bridge` 逐子段控制渲染；对应子段关闭时连同占位提示一起跳过。
 /// - 全部子段关闭（B0 无记忆注入）→ 整个记忆块不产生（返回空串，由装配器跳过）。
-pub(super) fn build_memory(context: &PromptContext, config: &PromptConfig) -> String {
+fn build_memory_legacy(context: &PromptContext, config: &PromptConfig) -> String {
     // B0 无记忆注入：所有记忆子段关闭 → 整块不产生（含头部与占位）。
     if !config.include_narrative
         && !config.include_memory_rag
@@ -118,6 +147,200 @@ pub(super) fn build_memory(context: &PromptContext, config: &PromptConfig) -> St
     }
 
     parts.join("")
+}
+
+/// 选择路径：候选统一贪心选择后按通道分流渲染。
+///
+/// 渲染规则:
+/// - 召回类（L1/L2）按选择顺序渲染为 `[相关记忆]` + 编号行，作为 `memory_context` 返回，
+///   不再进入系统提示（不产生 `## 相关历史记忆` 及其占位）；
+/// - 近期脉络按 `created_at` 降序（展示顺序）渲染在 `## 近期对话脉络` 下，
+///   候选存在但全部被预算挤掉时放占位；
+/// - 原文子段：有 `L1Excerpt` 入选时按选择顺序渲染片段（不再注入 utt 块）；
+///   无片段入选时 utt 块在剩余预算内整块取舍兜底（跳过放不下的块）；
+/// - 桥接在剩余预算内整段取舍（保最近）；
+/// - 完全无内容（含占位触发条件不成立）时整段返回空串。
+fn build_memory_selected(
+    context: &PromptContext,
+    config: &PromptConfig,
+) -> (String, Option<String>) {
+    // 所有记忆子段关闭 → 整块不产生
+    if !config.include_narrative
+        && !config.include_memory_rag
+        && !config.include_utt
+        && !config.include_bridge
+    {
+        return (String::new(), None);
+    }
+
+    let budget = config
+        .memory_layer_budget_chars
+        .unwrap_or_else(|| LayerBudgetConfig::default().budget_chars());
+
+    // 候选按子段开关过滤（召回与脉络互不影响；原文片段跟随原文通道开关）
+    let candidates: Vec<MemoryUnit> = context
+        .memory_units
+        .iter()
+        .filter(|unit| match unit.kind {
+            MemoryUnitKind::L1Summary | MemoryUnitKind::L2Event => config.include_memory_rag,
+            MemoryUnitKind::L1Excerpt => config.include_utt,
+            MemoryUnitKind::RecentNarrative => config.include_narrative,
+        })
+        .cloned()
+        .collect();
+    let has_narrative_candidate = candidates
+        .iter()
+        .any(|unit| unit.kind == MemoryUnitKind::RecentNarrative);
+
+    let selection = select_memory_units(&candidates, budget);
+
+    let mut recall_lines: Vec<&str> = Vec::new();
+    let mut excerpt_lines: Vec<&str> = Vec::new();
+    let mut narrative_units: Vec<&MemoryUnit> = Vec::new();
+    for unit in &selection.units {
+        match unit.kind {
+            MemoryUnitKind::L1Summary | MemoryUnitKind::L2Event => {
+                recall_lines.push(unit.text.as_str())
+            }
+            MemoryUnitKind::L1Excerpt => excerpt_lines.push(unit.text.as_str()),
+            MemoryUnitKind::RecentNarrative => narrative_units.push(unit),
+        }
+    }
+
+    let memory_context = if recall_lines.is_empty() {
+        None
+    } else {
+        let mut text = String::from("[相关记忆]");
+        for (index, line) in recall_lines.iter().enumerate() {
+            text.push_str(&format!("\n{}. {}", index + 1, line));
+        }
+        Some(text)
+    };
+
+    // 展示顺序按时间降序（选择顺序是收益序，展示按时间读起来更连贯）
+    narrative_units.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let mut remaining = budget.saturating_sub(selection.used_chars);
+
+    // 桥接：整段放得下则整段，否则按行保最近（截断提示计入剩余预算）
+    let bridge = if config.include_bridge {
+        context
+            .bridge_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                let chars = text.chars().count();
+                if chars <= remaining {
+                    remaining -= chars;
+                    text.to_string()
+                } else {
+                    let tail = take_tail(text, remaining);
+                    remaining = remaining.saturating_sub(tail.chars().count());
+                    tail
+                }
+            })
+            .filter(|text| !text.is_empty())
+    } else {
+        None
+    };
+
+    // 原文片段：有入选片段时片段独占原文子段（不再注入 utt 块）；
+    // 无片段入选（含全部超预算）时按剩余预算用 utt 块兜底。
+    let utt = if config.include_utt {
+        if excerpt_lines.is_empty() {
+            context
+                .utt_context
+                .as_deref()
+                .map(|text| pick_utt_blocks(text, remaining))
+                .filter(|text| !text.is_empty())
+        } else {
+            Some(excerpt_lines.join(UTT_BLOCK_SEPARATOR))
+        }
+    } else {
+        None
+    };
+
+    let narrative_section = if narrative_units.is_empty() {
+        None
+    } else {
+        let texts: Vec<String> = narrative_units
+            .iter()
+            .map(|unit| unit.text.clone())
+            .collect();
+        let mut lines = vec![
+            "## 近期对话脉络".to_string(),
+            build_cross_session_narrative(&texts),
+        ];
+        for (index, unit) in narrative_units.iter().enumerate() {
+            lines.push(format!("  {}. {}", index + 1, unit.text));
+        }
+        Some(lines.join("\n"))
+    };
+
+    // 只有真实内容（含单独的 memory_context）才产生记忆段；占位本身不算内容
+    let has_content = memory_context.is_some()
+        || narrative_section.is_some()
+        || utt.is_some()
+        || bridge.is_some();
+    if !has_content {
+        return (String::new(), memory_context);
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    parts.push(MEMORY_SECTION_INTRO.to_string());
+
+    if config.include_narrative {
+        match narrative_section {
+            Some(section) => parts.push(format!("\n\n{section}")),
+            None if has_narrative_candidate => {
+                parts.push(format!("\n\n## 近期对话脉络\n{NARRATIVE_PLACEHOLDER}"));
+            }
+            None => {}
+        }
+    }
+    if let Some(utt) = &utt {
+        parts.push(format!("\n\n## 原文片段\n{UTT_LEAD}{utt}"));
+    }
+    if let Some(bridge) = &bridge {
+        parts.push(format!(
+            "\n\n## 桥接（上一会话尾部）\n{BRIDGE_LEAD}{bridge}"
+        ));
+    }
+
+    (parts.join(""), memory_context)
+}
+
+/// 在预算内整块挑选原文片段（块按相似度降序传入）。
+///
+/// 规则:
+/// - 以空行切块，块间分隔符（2 字符）计入预算；
+/// - 放不下的块直接跳过并继续看后续块（不截半、不因单块过大提前结束）；
+/// - 空块跳过。
+fn pick_utt_blocks(text: &str, budget: usize) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+
+    for block in text.split(UTT_BLOCK_SEPARATOR) {
+        let block = block.trim();
+        if block.is_empty() {
+            continue;
+        }
+        let chars = block.chars().count();
+        let separator = if kept.is_empty() { 0 } else { 2 };
+        if used + separator + chars > budget {
+            continue;
+        }
+        used += separator + chars;
+        kept.push(block);
+    }
+
+    kept.join(UTT_BLOCK_SEPARATOR)
 }
 
 // =========================================================

@@ -210,7 +210,7 @@ pub(crate) struct PlanCounts {
 ///
 /// 返回:
 /// - 与 `plan_items` 一致的题数：先按 `run.question_sample` 取每档选中数，
-///   再按 `run.question_limit` 跨档位累计截断；
+///   声明折号时只计选中折，再按 `run.question_limit` 跨档位累计截断；
 /// - 条件数按 `matrix.conditions()` 计，条数为各档题数乘以该档条件数。
 ///
 /// 说明: 只读取行，不修改档位；抽样结果与运行器同源（同一个 `sample_tier`）。
@@ -222,9 +222,20 @@ pub(crate) fn plan_counts(matrix: &RunMatrix, tiers: &[BaselineTier]) -> PlanCou
     for tier in tiers {
         let available = match matrix.run.question_sample {
             Some(budget) => {
-                super::sample::sample_tier(&tier.manifest.tier.id, &tier.rows, budget)
-                    .1
-                    .selected
+                let selected = super::sample::sample_tier(
+                    &tier.manifest.tier.id,
+                    &tier.rows,
+                    budget,
+                    matrix.run.fold_total,
+                )
+                .1
+                .selected;
+                match (matrix.run.fold_total, matrix.run.fold_indices.as_deref()) {
+                    (Some(total), Some(indices)) => {
+                        super::sample::kept_in_folds(selected, total, indices)
+                    }
+                    _ => selected,
+                }
             }
             None => tier.rows.len(),
         };

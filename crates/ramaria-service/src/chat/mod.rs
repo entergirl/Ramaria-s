@@ -58,3 +58,6 @@ mod tests_eval;
 
 #[cfg(test)]
 mod tests_thinking;
+
+#[cfg(test)]
+mod tests_recall;

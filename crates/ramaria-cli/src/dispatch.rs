@@ -76,6 +76,17 @@ pub(crate) fn eval_command(args: &EvalArgs) -> Option<EvalCommand> {
             run_id: run_id.clone(),
             output: output.clone(),
         },
+        EvalCmd::Compare {
+            left,
+            right,
+            output,
+            ignore_budget,
+        } => EvalCommand::Compare {
+            left: left.clone(),
+            right: right.clone(),
+            output: output.clone(),
+            ignore_budget: *ignore_budget,
+        },
     };
     Some(mapped)
 }
@@ -585,6 +596,26 @@ mod tests {
             Some(EvalCommand::CorpusVerify {
                 name: "lifebench".to_string(),
                 language: Some("zh".to_string()),
+            })
+        );
+    }
+
+    /// 比较参数原样映射到评测层命令。
+    #[test]
+    fn eval_command_maps_compare() {
+        let eval = args(Some(EvalCmd::Compare {
+            left: "run-a".to_string(),
+            right: "run-b".to_string(),
+            output: Some(PathBuf::from("out/compare")),
+            ignore_budget: false,
+        }));
+        assert_eq!(
+            eval_command(&eval),
+            Some(EvalCommand::Compare {
+                left: "run-a".to_string(),
+                right: "run-b".to_string(),
+                output: Some(PathBuf::from("out/compare")),
+                ignore_budget: false,
             })
         );
     }

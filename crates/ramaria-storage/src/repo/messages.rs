@@ -20,10 +20,12 @@ use ramaria_core::types::{Message, MessageKey, MessageRole, MessageSource};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+mod between;
 mod last_visible;
 mod time_queries;
 
-// 时序与存在性查询经本模块转出：`crate::repo::messages::X` 为既有调用路径
+// 区间与时序查询经本模块转出：`crate::repo::messages::X` 为既有调用路径
+pub use between::list_between;
 pub use last_visible::list_last_visible_messages;
 pub use time_queries::{
     get_last_message_time, has_local_user_message_by_persona, last_message_time_by_session,

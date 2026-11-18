@@ -319,7 +319,7 @@ fn zh3(text: &str, slot: InjectionSlot) -> (InjectionSlot, String) {
 
 #[test]
 fn coordinated_disabled_keeps_everything_unchanged() {
-    // enabled=false（v1.7 等价路径的防御）：不做任何裁剪，原样保留
+    // enabled=false（回退路径的防御）：不做任何裁剪，原样保留
     let layers = vec![
         zh3("行为规则文本", InjectionSlot::Behavior),
         zh3("知识卡片内容", InjectionSlot::Knowledge),
@@ -331,6 +331,28 @@ fn coordinated_disabled_keeps_everything_unchanged() {
     assert_eq!(out.memory_context.as_deref(), Some("记忆摘要内容"));
     assert!(out.dropped.is_empty());
     assert!(!out.fallback_truncated);
+    // 关闭时池统计 = 非行为层 + RAG（仅统计口径，不参与裁剪）
+    assert_eq!(out.pool_tokens, 12);
+    assert_eq!(out.injected_tokens, 15);
+}
+
+/// 行为层是固定块：不计入池、永不进入丢弃清单。
+#[test]
+fn coordinated_behavior_layer_is_fixed_and_never_dropped() {
+    let layers = vec![
+        zh3("行为规则文本", InjectionSlot::Behavior),
+        zh3("知识卡片内容", InjectionSlot::Knowledge),
+    ];
+    // 池预算 1：行为块仍完整保留，知识块走兜底截断
+    let out = allocate_injection_budget(&layers, None, &cfg(true, 1));
+    assert_eq!(
+        out.kept[0],
+        (InjectionSlot::Behavior, "行为规则文本".to_string()),
+        "行为块始终完整保留"
+    );
+    assert!(out.pool_tokens <= 1, "池内不超预算: {}", out.pool_tokens);
+    assert!(!out.dropped.contains(&InjectionSlot::Behavior));
+    assert_eq!(out.injected_tokens, 3 + out.pool_tokens);
 }
 
 #[test]
@@ -341,18 +363,19 @@ fn coordinated_within_budget_keeps_all() {
         zh3("表达风格示例", InjectionSlot::Style),
         zh3("脉络最近摘要", InjectionSlot::Memory),
     ];
-    // 5 项各 3 token：总池 15 → 全部保留
+    // 可裁项各 3 token（3 层 + RAG = 12）→ 池 15 足以全部保留
     let out = allocate_injection_budget(&layers, Some("记忆摘要内容"), &cfg(true, 15));
     assert_eq!(out.kept.len(), 4);
     assert!(out.memory_context.is_some());
     assert!(out.dropped.is_empty());
+    assert_eq!(out.pool_tokens, 12);
     assert_eq!(out.injected_tokens, 15);
 }
 
 #[test]
 fn coordinated_over_budget_drops_lowest_priority_first() {
-    // 默认 order：rag > behavior > knowledge > style > memory
-    // 总池 9 → rag + behavior + knowledge 恰好装满；style/memory 先被丢
+    // 默认 order：rag > behavior > knowledge > style > memory；behavior 固定不占池
+    // 池 9 → rag + knowledge + style 恰好装满；memory 先被丢
     let layers = vec![
         zh3("行为规则文本", InjectionSlot::Behavior),
         zh3("知识卡片内容", InjectionSlot::Knowledge),
@@ -363,21 +386,26 @@ fn coordinated_over_budget_drops_lowest_priority_first() {
     let slots: Vec<InjectionSlot> = out.kept.iter().map(|(s, _)| *s).collect();
     assert_eq!(
         slots,
-        vec![InjectionSlot::Behavior, InjectionSlot::Knowledge],
-        "高优先注入块保留（RAG 走 memory_context 独立通道）"
+        vec![
+            InjectionSlot::Behavior,
+            InjectionSlot::Knowledge,
+            InjectionSlot::Style
+        ],
+        "行为固定保留，池内按优先级保留（RAG 走 memory_context 独立通道）"
     );
     assert_eq!(
         out.dropped,
-        vec![InjectionSlot::Style, InjectionSlot::Memory],
+        vec![InjectionSlot::Memory],
         "低优先通道先被整块丢弃"
     );
     assert_eq!(out.memory_context.as_deref(), Some("记忆摘要内容"));
-    assert_eq!(out.injected_tokens, 9, "总注入 ≤ 预算");
+    assert_eq!(out.pool_tokens, 9, "池内 ≤ 预算");
+    assert_eq!(out.injected_tokens, 12, "总量 = 行为块 + 池内");
 }
 
 #[test]
 fn coordinated_custom_order_and_unlisted_drop_first() {
-    // order = [style, memory, rag]；behavior/knowledge 未列出 → 最先被丢
+    // order = [style, memory, rag]；knowledge 未列出 → 最先被丢；behavior 固定不占池
     let mut c = cfg(true, 9);
     c.order = vec![
         InjectionSlot::Style,
@@ -394,21 +422,26 @@ fn coordinated_custom_order_and_unlisted_drop_first() {
     let slots: Vec<InjectionSlot> = out.kept.iter().map(|(s, _)| *s).collect();
     assert_eq!(
         slots,
-        vec![InjectionSlot::Style, InjectionSlot::Memory],
+        vec![
+            InjectionSlot::Behavior,
+            InjectionSlot::Style,
+            InjectionSlot::Memory
+        ],
         "列出的高优先注入块保留（RAG 走 memory_context 独立通道）"
     );
     assert_eq!(
         out.dropped,
-        vec![InjectionSlot::Behavior, InjectionSlot::Knowledge],
+        vec![InjectionSlot::Knowledge],
         "未列出通道比所有列出通道更低优先"
     );
     assert_eq!(out.memory_context.as_deref(), Some("记忆摘要内容"));
-    assert_eq!(out.injected_tokens, 9);
+    assert_eq!(out.pool_tokens, 9);
+    assert_eq!(out.injected_tokens, 12);
 }
 
 #[test]
-fn coordinated_total_never_exceeds_budget_across_budget_levels() {
-    // 各层/rag 长度不等（中英混合），遍历预算档位断言总注入 ≤ 预算
+fn coordinated_pool_never_exceeds_budget_across_budget_levels() {
+    // 各层/rag 长度不等（中英混合），遍历预算档位断言池内注入 ≤ 预算
     let layers = vec![
         (
             InjectionSlot::Behavior,
@@ -428,44 +461,57 @@ fn coordinated_total_never_exceeds_budget_across_budget_levels() {
         ),
     ];
     let rag = "用户提到喜欢猫，养了一只橘猫，最近想换工作。";
-    let total = layers
+    let pool_total = layers[1..]
         .iter()
         .map(|(_, c)| estimate_tokens(c))
         .sum::<usize>()
         + estimate_tokens(rag);
+    let behavior_tokens = estimate_tokens(&layers[0].1);
 
     for budget in [0usize, 1, 3, 5, 10, 20, 50, 1000] {
         let out = allocate_injection_budget(&layers, Some(rag), &cfg(true, budget));
         assert!(
-            out.injected_tokens <= budget,
-            "总注入 {} > 预算 {budget}",
-            out.injected_tokens
+            out.pool_tokens <= budget,
+            "池内注入 {} > 预算 {budget}",
+            out.pool_tokens
         );
-        // budget=0 时全丢；budget 极大时全保留
+        assert_eq!(
+            out.injected_tokens,
+            behavior_tokens + out.pool_tokens,
+            "总量 = 固定行为块 + 池内"
+        );
+        assert!(
+            out.kept
+                .iter()
+                .any(|(slot, _)| *slot == InjectionSlot::Behavior),
+            "行为块任何预算下都保留"
+        );
         if budget == 0 {
-            assert!(out.kept.is_empty());
+            assert_eq!(out.pool_tokens, 0);
             assert!(out.memory_context.is_none());
         }
-        if budget >= total {
+        if budget >= pool_total {
             assert!(out.dropped.is_empty(), "大预算不应丢弃");
         }
     }
 }
 
 #[test]
-fn coordinated_zero_budget_drops_all() {
+fn coordinated_zero_budget_keeps_behavior_only() {
     let layers = vec![
         zh3("行为规则文本", InjectionSlot::Behavior),
         zh3("脉络最近摘要", InjectionSlot::Memory),
     ];
     let out = allocate_injection_budget(&layers, Some("记忆摘要内容"), &cfg(true, 0));
-    assert!(out.kept.is_empty());
+    assert_eq!(out.kept.len(), 1, "预算 0 仅保留固定行为块");
+    assert_eq!(out.kept[0].0, InjectionSlot::Behavior);
     assert!(out.memory_context.is_none());
-    assert_eq!(out.injected_tokens, 0);
+    assert_eq!(out.pool_tokens, 0);
+    assert_eq!(out.injected_tokens, 3);
     assert_eq!(
         out.dropped,
-        vec![InjectionSlot::Behavior, InjectionSlot::Memory],
-        "预算 0 → 全部通道丢弃"
+        vec![InjectionSlot::Memory],
+        "预算 0 → 可裁通道全部丢弃"
     );
 }
 
@@ -479,34 +525,37 @@ fn coordinated_empty_contents_skipped_without_dropping() {
     assert!(out.kept.is_empty(), "空白注入块不占预算");
     assert!(out.memory_context.is_none(), "空白 RAG 视为无注入");
     assert!(out.dropped.is_empty());
+    assert_eq!(out.pool_tokens, 0);
     assert_eq!(out.injected_tokens, 0);
 }
 
 #[test]
 fn coordinated_rag_dropped_when_low_priority_and_over_budget() {
-    // rag 未列入 order → 低优先；预算只够 behavior → rag 被整体丢弃
+    // rag 未列入 order → 低优先；池预算只够已列出的知识层 → rag 被整体丢弃
     let mut c = cfg(true, 3);
-    c.order = vec![InjectionSlot::Behavior];
-    let layers = vec![zh3("行为规则文本", InjectionSlot::Behavior)];
+    c.order = vec![InjectionSlot::Knowledge];
+    let layers = vec![zh3("知识卡片内容", InjectionSlot::Knowledge)];
     let out = allocate_injection_budget(&layers, Some("记忆摘要内容"), &c);
-    assert_eq!(out.kept.len(), 1, "behavior 保留");
+    assert_eq!(out.kept, layers, "知识层保留");
     assert!(out.memory_context.is_none(), "RAG 被整块丢弃");
     assert_eq!(out.dropped, vec![InjectionSlot::Rag]);
+    assert_eq!(out.pool_tokens, 3);
 }
 
 #[test]
 fn coordinated_single_huge_layer_fallback_truncation() {
-    // 唯一高优先通道单块超总池 → 兜底句子边界截断，估算 ≤ 预算
+    // 唯一可裁高优先通道单块超总池 → 兜底句子边界截断，池内估算 ≤ 预算
     let mut c = cfg(true, 10);
-    c.order = vec![InjectionSlot::Behavior];
-    let huge = "行为规则".to_string() + &"共情回应注意语气自然避免机械说教。".repeat(10);
+    c.order = vec![InjectionSlot::Knowledge];
+    let huge = "知识卡片".to_string() + &"共情回应注意语气自然避免机械说教。".repeat(10);
     assert!(estimate_tokens(&huge) > 10, "构造应超预算");
-    let layers = vec![(InjectionSlot::Behavior, huge)];
+    let layers = vec![(InjectionSlot::Knowledge, huge)];
     let out = allocate_injection_budget(&layers, None, &c);
     assert!(out.fallback_truncated, "单块超池触发兜底截断");
     assert_eq!(out.kept.len(), 1);
     let kept_tokens = estimate_tokens(&out.kept[0].1);
     assert!(kept_tokens <= 10, "兜底截断后 {kept_tokens} ≤ 预算");
+    assert!(out.pool_tokens <= 10);
     assert!(out.dropped.is_empty(), "最高优先兜底不算丢弃");
 }
 
@@ -546,6 +595,7 @@ fn coordinated_utf8_multibyte_safe_on_truncation() {
         kept
     );
     assert!(estimate_tokens(kept) <= 4, "估算 ≤ 预算");
+    assert!(out.pool_tokens <= 4);
     // 输入保持合法（无中间 panic、无替换符）
     assert!(!kept.contains('\u{FFFD}'), "不应产生替换符");
 }

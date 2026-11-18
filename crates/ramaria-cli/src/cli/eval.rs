@@ -142,6 +142,23 @@ pub(crate) enum EvalCmd {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+
+    /// 对两次已判分运行做逐题配对比较
+    Compare {
+        /// 左侧运行 id（也可以是运行根目录路径）
+        left: String,
+
+        /// 右侧运行 id
+        right: String,
+
+        /// 报告输出目录（缺省为左侧运行根下 compare）
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// 忽略预算差异，按档位与管线配对（调参预算轴用）
+        #[arg(long)]
+        ignore_budget: bool,
+    },
 }
 
 /// 语料管理子命令。

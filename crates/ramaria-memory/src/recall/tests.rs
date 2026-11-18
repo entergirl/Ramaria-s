@@ -1083,3 +1083,99 @@ async fn touch_disabled_skips_access_time_write() {
     assert_eq!(untouched.fused_count, touched.fused_count);
     assert_eq!(untouched.filtered_count, touched.filtered_count);
 }
+
+/// 分层配额：L1 超配额按分数截断，L2 候选不被 L1 挤占，丢弃记 `LayerQuota`。
+#[tokio::test]
+async fn layer_quotas_truncate_l1_and_keep_l2() {
+    let mut cfg = config();
+    // 融合候选取 l1 + l2 = 4；L2 短文本排在首位，其余 3 条 L1 进入候选
+    cfg.retrieval.l1_retrieve_top_k = 2;
+    cfg.retrieval.l2_retrieve_top_k = 2;
+    let storage = test_storage("layer-quota").await;
+    let retriever = RwLock::new(Retriever::new());
+    {
+        let mut guard = retriever.write().expect("锁可用");
+        for summary in [
+            "最近工作压力很大，晚上常常睡不好",
+            "工作压力主要来自项目排期太紧",
+            "工作压力大时喜欢一个人散步",
+            "工作压力缓解之后想出去旅行",
+        ] {
+            guard.index_l1(&L1DocView {
+                id: Uuid::new_v4(),
+                summary: summary.to_string(),
+                keywords: Some("工作压力".to_string()),
+                persona_uid: Some("char-0001".to_string()),
+                created_at: 1_000,
+                occurred_at: 1_000,
+                salience: 0.8,
+                last_accessed_at: None,
+            });
+        }
+        guard.index_l2(&L2DocView {
+            id: 7,
+            title: "工作压力".to_string(),
+            summary: "工作压力".to_string(),
+            keywords: Some("工作压力".to_string()),
+            attitude: None,
+            paraphrase: None,
+            persona_uid: "char-0001".to_string(),
+            share: 1.0,
+            confidence: 0.9,
+            created_at: 1_000,
+            start: 1_000,
+            end: 1_000,
+            salience: 0.8,
+        });
+    }
+
+    let mut trace = RecallTrace::default();
+    let output = assemble_recall_with(
+        RecallInput {
+            retriever: &retriever,
+            keyword_mirror: &RwLock::new(KeywordService::new()),
+            storage: storage.as_ref(),
+            embedding: None,
+            query: "工作压力",
+            persona_uid: Some("char-0001"),
+            persona_kind: Some(PersonaKind::Char),
+            retrieval: &cfg.retrieval,
+            decay: &cfg.decay,
+            utt: &cfg.utt,
+            gates: RecallGates {
+                memory_rag: true,
+                utt: false,
+            },
+            memory_layers: RecallMemoryLayers::default(),
+            now_ms: 2_000,
+            as_of_ms: None,
+        },
+        RecallOptions {
+            trace: Some(&mut trace),
+            touch: false,
+            ..RecallOptions::default()
+        },
+    )
+    .await;
+
+    let l1_hits = output.hits.iter().filter(|hit| hit.layer == "l1").count();
+    let l2_hits = output.hits.iter().filter(|hit| hit.layer == "l2").count();
+    assert_eq!(l1_hits, 2, "L1 按配额截断: {:?}", output.hits);
+    assert_eq!(l2_hits, 1, "L2 候选不被 L1 挤占: {:?}", output.hits);
+    assert!(
+        output.hits.windows(2).all(|w| w[0].score >= w[1].score),
+        "配额截断保持分数降序"
+    );
+    assert_eq!(
+        output.filtered_count,
+        output.hits.len(),
+        "过滤计数按配额后条数"
+    );
+    assert!(
+        trace
+            .dropped
+            .iter()
+            .any(|d| d.reason == DropReason::LayerQuota),
+        "超配额条目记 LayerQuota"
+    );
+}

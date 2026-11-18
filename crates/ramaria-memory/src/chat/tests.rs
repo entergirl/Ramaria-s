@@ -252,6 +252,122 @@ async fn weighted_no_hit_falls_back_to_recent_l1() {
     assert!(material.recent_summaries[0].contains("回退取到的最近摘要"));
 }
 
+/// 加权路径：结构化脉络单元与摘要行同序，分数取检索融合分（非零、降序）。
+#[tokio::test]
+async fn weighted_path_produces_scored_narrative_units() {
+    let storage = test_storage("weighted-units").await;
+    let cfg = RamariaConfig::default(); // narrative_weighted = true
+    let now = ramaria_core::types::now_ms();
+
+    let mut retriever = Retriever::new();
+    for (summary, keywords, age_days) in [
+        ("用户讨论了Rust异步编程", "Rust,编程", 3_i64),
+        ("用户和朋友去吃了火锅", "社交,火锅", 1_i64),
+    ] {
+        retriever.index_l1(&L1DocView {
+            id: Uuid::new_v4(),
+            summary: summary.to_string(),
+            keywords: Some(keywords.to_string()),
+            persona_uid: Some("rama-0001".to_string()),
+            created_at: now - age_days * 86_400_000,
+            occurred_at: now - age_days * 86_400_000,
+            salience: 0.5,
+            last_accessed_at: None,
+        });
+    }
+    let retriever = RwLock::new(retriever);
+
+    let material = load_narrative_material(
+        storage.as_ref(),
+        &retriever,
+        &cfg.retrieval,
+        &cfg.decay,
+        true,
+        "rama-0001",
+        "Rust 编程",
+    )
+    .await;
+
+    assert_eq!(
+        material.recent_units.len(),
+        material.recent_summaries.len(),
+        "结构化单元与摘要行逐条对应"
+    );
+    assert!(
+        material
+            .recent_units
+            .iter()
+            .all(|unit| unit.kind == MemoryUnitKind::RecentNarrative)
+    );
+    assert!(
+        material.recent_units[0].score > 0.0,
+        "加权路径首条分数应为检索融合分"
+    );
+    assert!(
+        material
+            .recent_units
+            .windows(2)
+            .all(|pair| pair[0].score >= pair[1].score),
+        "单元分数按融合分降序"
+    );
+    let unit_texts: Vec<&str> = material
+        .recent_units
+        .iter()
+        .map(|unit| unit.text.as_str())
+        .collect();
+    let summary_texts: Vec<&str> = material
+        .recent_summaries
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(unit_texts, summary_texts, "单元正文即脉络行");
+}
+
+/// 回退「最近 N 条」路径：按最近优先排名赋分 `1/(rank+1)`，标识沿用 L1 格式。
+#[tokio::test]
+async fn fallback_path_assigns_rank_scores_to_units() {
+    let storage = test_storage("narrative-rank").await;
+    ensure_persona(storage.as_ref(), "rama-0001").await;
+    let session = storage
+        .create_session(None)
+        .await
+        .expect("session 创建应成功");
+    for (index, summary) in ["较旧摘要", "较新摘要"].iter().enumerate() {
+        let mut l1 = MemoryL1::new(session.id, summary.to_string(), Some("下午".to_string()));
+        l1.persona_uid = Some("rama-0001".to_string());
+        l1.created_at = 1_700_000_000_000 + index as i64 * 1_000;
+        storage.save_memory_l1(&l1).await.expect("L1 写入应成功");
+    }
+
+    let mut cfg = RamariaConfig::default();
+    cfg.retrieval.narrative_weighted = false;
+    let retriever = RwLock::new(Retriever::new());
+    let material = load_narrative_material(
+        storage.as_ref(),
+        &retriever,
+        &cfg.retrieval,
+        &cfg.decay,
+        true,
+        "rama-0001",
+        "任意输入",
+    )
+    .await;
+
+    assert_eq!(material.recent_units.len(), 2);
+    assert_eq!(material.recent_units[0].score, 1.0);
+    assert_eq!(material.recent_units[1].score, 0.5);
+    assert!(
+        material.recent_units[0].text.contains("较新摘要"),
+        "最近一条排在最前"
+    );
+    assert!(
+        material
+            .recent_units
+            .iter()
+            .all(|unit| unit.id.starts_with("L1:"))
+    );
+}
+
 /// 服务层懒加载槽（`RwLock<Option<Retriever>>`）未加载 → 空检索 → 回退最近 N 条。
 #[tokio::test]
 async fn unloaded_slot_falls_back_to_recent_l1() {
@@ -409,6 +525,7 @@ fn segment_style_inputs<'a>(
         recent_state: RecentStateConfig::default(),
         proactive: None,
         material: MaterialLoadMask::default(),
+        memory_units: &[],
     }
 }
 
@@ -747,6 +864,7 @@ fn material_mask_inputs<'a>(
         recent_state: RecentStateConfig::default(),
         proactive: None,
         material,
+        memory_units: &[],
     }
 }
 

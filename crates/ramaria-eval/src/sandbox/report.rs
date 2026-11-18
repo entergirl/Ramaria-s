@@ -356,6 +356,7 @@ fn drop_reason_name(reason: DropReason) -> &'static str {
         DropReason::FusionCut => "fusion_cut",
         DropReason::LayerFiltered => "layer_filtered",
         DropReason::PersonaShare => "persona_share",
+        DropReason::LayerQuota => "layer_quota",
         DropReason::MaxMemories => "max_memories",
         DropReason::DocMissing => "doc_missing",
         DropReason::PersonaMismatch => "persona_mismatch",

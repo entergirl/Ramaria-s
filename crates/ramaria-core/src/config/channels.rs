@@ -48,11 +48,20 @@ pub struct UttConfig {
     /// 默认 80（更大块、更少切分）。
     pub max_msgs_per_block: u32,
     /// 对话时检索返回的 utt 块数量（top_k）。
-    /// 默认 3（top_k=1 会显著劣化事实召回）。
+    ///
+    /// 默认 0 = 按原文片段预算 `max_block_chars` 与块均长自动估算（区间 4–20）；
+    /// 显式非 0 值优先，不做估算。
     pub retrieve_top_k: u32,
     /// 原文片段注入的字符预算上限（所有块合计）。
     /// 超预算时按相似度从低到高丢弃整块，不做块内截断。
     pub max_block_chars: u32,
+    /// L1 区间原文片段的字符上限（单个片段，按消息区间取原文）。
+    ///
+    /// 说明:
+    /// - 与 `max_block_chars` 独立：前者约束按 L1 命中区间取的原文片段，
+    ///   后者约束 utt 话语块的注入总量；
+    /// - `0` = 不注入区间片段（原文路回退到 utt 块兜底）。
+    pub excerpt_max_chars: u32,
     /// 原文注入的 persona 类型白名单。
     /// 白名单外的 persona（助手/系统类）不注入原文。
     pub persona_kind_whitelist: Vec<PersonaKind>,
@@ -63,15 +72,17 @@ impl Default for UttConfig {
     ///
     /// 返回:
     /// - 启用全链路，10 分钟间隙 / 80 条上限切分。
-    /// - 检索 top_k=3（top_k=1 会显著劣化，故保留 3），注入预算 1500 字符。
+    /// - 检索条数默认 0（自动估算，无统计时回退 3），注入预算 1500 字符。
+    /// - 区间片段上限 400 字符。
     /// - 白名单 = 角色类 persona（char/anim/oc/hist）。
     fn default() -> Self {
         Self {
             enabled: true,
             theta_gap_minutes: 10,
             max_msgs_per_block: 80,
-            retrieve_top_k: 3,
+            retrieve_top_k: 0,
             max_block_chars: 1500,
+            excerpt_max_chars: 400,
             persona_kind_whitelist: vec![
                 PersonaKind::Char,
                 PersonaKind::Anim,

@@ -70,6 +70,17 @@ pub enum EvalCommand {
         /// 产物输出路径（缺省为被引用运行根下的 oracle）
         output: Option<PathBuf>,
     },
+    /// 对两次已判分运行做逐题配对比较
+    Compare {
+        /// 左侧运行 id（也可以是运行根目录路径）
+        left: String,
+        /// 右侧运行 id
+        right: String,
+        /// 报告输出目录（缺省为左侧运行根下 compare）
+        output: Option<PathBuf>,
+        /// 忽略预算差异，按档位与管线配对（调参预算轴用）
+        ignore_budget: bool,
+    },
 }
 
 impl EvalCommand {
@@ -82,6 +93,7 @@ impl EvalCommand {
             Self::Score { .. } => "score",
             Self::Report { .. } => "report",
             Self::Oracle { .. } => "oracle",
+            Self::Compare { .. } => "compare",
         }
     }
 }
@@ -99,6 +111,7 @@ impl EvalCommand {
 /// - `run`：按矩阵批量运行，摘要写标准输出（已存在运行根则续跑）；
 /// - `score`：对已有运行结果判分，产物写运行根下 `score/`，摘要写标准输出；
 /// - `oracle`：以预置上下文复用被引用运行的矩阵跑一遍，摘要写标准输出；
+/// - `compare`：对两次已判分运行做逐题配对比较，产物写输出目录（缺省左侧运行根下 `compare/`）；
 /// - 其余子命令：`Unsupported`（尚未实现）。
 pub async fn run(command: Option<EvalCommand>, context: EvalContext) -> RamariaResult<()> {
     match command {
@@ -172,6 +185,26 @@ pub async fn run(command: Option<EvalCommand>, context: EvalContext) -> RamariaR
         Some(EvalCommand::Oracle { run_id, output }) => {
             let report = crate::oracle::run(&run_id, output).await?;
             println!("{}", report.render());
+            Ok(())
+        }
+        Some(EvalCommand::Compare {
+            left,
+            right,
+            output,
+            ignore_budget,
+        }) => {
+            let cwd = std::env::current_dir()
+                .map_err(|error| RamariaError::io("读取当前工作目录失败", Some(error)))?;
+            let outcome = crate::compare::run(
+                &cwd,
+                crate::compare::CompareOptions {
+                    left,
+                    right,
+                    output,
+                    ignore_budget,
+                },
+            )?;
+            print!("{}", outcome.render());
             Ok(())
         }
     }
@@ -301,6 +334,15 @@ mod tests {
                     output: None,
                 },
                 "oracle",
+            ),
+            (
+                EvalCommand::Compare {
+                    left: "a".into(),
+                    right: "b".into(),
+                    output: None,
+                    ignore_budget: false,
+                },
+                "compare",
             ),
         ];
         for (command, expected) in cases {

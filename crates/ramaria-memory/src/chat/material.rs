@@ -15,8 +15,9 @@ use ramaria_core::types::{PersonaExample, PersonaFact, ProfileField};
 use crate::behavior::MergedDecision;
 use crate::init::resolve_chat_style_rules;
 use crate::prompt::builder::{
-    ProactivePromptContext, PromptConfig, PromptContext, assemble_prompt,
+    BuiltPrompt, ProactivePromptContext, PromptConfig, PromptContext, assemble_prompt_with_memory,
 };
+use crate::prompt::memory_select::MemoryUnit;
 
 use super::persona_fallback::load_persona_toml_prompt;
 use super::recent_state;
@@ -179,6 +180,8 @@ impl Default for MaterialLoadMask {
 /// - `group_conversation`: 社交通道群聊标记（`Newline` 且为群聊时追加群聊说明段）。
 /// - `recent_state`: 近期状态消费配置（开关关闭时不查询、不注入）。
 /// - `material`: 素材加载层掩码（关闭的层不查库、取空集；默认全开）。
+/// - `memory_units`: 脉络层结构化候选（召回单元由服务层生成、脉络单元由
+///   `load_narrative_material` 产出）；空集回退既有脉络层渲染。
 pub struct PromptMaterialInputs<'a> {
     /// 人格标识（None 表示 rama 自身）。
     pub persona_uid: Option<&'a str>,
@@ -222,6 +225,8 @@ pub struct PromptMaterialInputs<'a> {
     pub proactive: Option<ProactivePromptContext>,
     /// 素材加载层掩码（默认全开）。
     pub material: MaterialLoadMask,
+    /// 脉络层结构化候选（空集 = 回退既有脉络层渲染）。
+    pub memory_units: &'a [MemoryUnit],
 }
 
 // =========================================================
@@ -446,6 +451,8 @@ pub async fn load_prompt_material(
             examples: inputs.examples.clone(),
             // memory_context 由调用方在 ChatRequest 中单独注入，不在此处拼入
             memory_context: None,
+            // 脉络层结构化候选（空集 = 回退既有脉络层渲染）
+            memory_units: inputs.memory_units.to_vec(),
             // 跨 session 上下文: 近期 L1 摘要 + 最后活跃时间
             recent_session_summaries: inputs.recent_summaries.to_vec(),
             last_active_at: inputs.last_active_at.map(|s| s.to_string()),
@@ -527,6 +534,8 @@ pub async fn load_prompt_material(
 /// 说明:
 /// - 消费 `load_prompt_material`：结构化素材走 `assemble_prompt`，
 ///   纯文本降级（无 persona / 冷启动）原样返回。
+/// - 只取系统提示，丢弃 `memory_context` 通道（需要两路结果时用
+///   [`build_system_prompt_with_memory`]）。
 ///
 /// 参数:
 /// - `storage`: 存储后端。
@@ -538,8 +547,34 @@ pub async fn build_system_prompt(
     storage: &dyn StorageBackend,
     inputs: &PromptMaterialInputs<'_>,
 ) -> String {
+    build_system_prompt_with_memory(storage, inputs)
+        .await
+        .system_prompt
+}
+
+/// 构建 System Prompt 与记忆层召回文本（普通装配路径）。
+///
+/// 说明:
+/// - 结构化素材经 `assemble_prompt_with_memory` 产出两路结果：系统提示承载
+///   脉络/原文/桥接，`memory_context` 承载选择后的 L1/L2 召回文本；
+/// - 纯文本降级（无 persona / 冷启动）只返回系统提示，`memory_context` 为 `None`
+///   （降级路径没有结构化上下文可承载候选）。
+///
+/// 参数:
+/// - `storage`: 存储后端。
+/// - `inputs`: 装配素材输入集合（字段语义见 `PromptMaterialInputs`）。
+///
+/// 返回:
+/// - `BuiltPrompt { system_prompt, memory_context }`。
+pub async fn build_system_prompt_with_memory(
+    storage: &dyn StorageBackend,
+    inputs: &PromptMaterialInputs<'_>,
+) -> BuiltPrompt {
     match load_prompt_material(storage, inputs).await {
-        LoadedPromptMaterial::Plain(prompt) => prompt,
-        LoadedPromptMaterial::Structured(ctx, config) => assemble_prompt(&ctx, &config),
+        LoadedPromptMaterial::Plain(prompt) => BuiltPrompt {
+            system_prompt: prompt,
+            memory_context: None,
+        },
+        LoadedPromptMaterial::Structured(ctx, config) => assemble_prompt_with_memory(&ctx, &config),
     }
 }

@@ -14,6 +14,9 @@
 //!
 //! 上下文格式化（对接 5-Block System Prompt）:
 //! - Block C (记忆上下文): 2-3 段 L1+L2 格式化文字
+//! - L1 行可叠加时段与实体槽位（实体来自 `memory_l1.context_json`，缺失时回退基础格式）
+
+use serde::Deserialize;
 
 use crate::retriever::SearchResult;
 use ramaria_core::config::RetrievalConfig;
@@ -69,13 +72,26 @@ impl RagConfig {
     ///
     /// 返回:
     /// - 供 Persona-Aware 过滤与上下文格式化使用的 `RagConfig`。
+    ///
+    /// 说明:
+    /// - `rag_max_memories == 0`（自动）时取分层条数之和并钳制到 4–20；
+    ///   分层条数也为 0（未经服务层估算的直接调用）时回退 5，
+    ///   保证直接调用 `assemble_recall` 的路径不会因 0 输出空上下文。
     pub fn from_retrieval_config(core: &RetrievalConfig) -> Self {
+        let max_memories = if core.rag_max_memories > 0 {
+            core.rag_max_memories as usize
+        } else {
+            match core.l1_retrieve_top_k as usize + core.l2_retrieve_top_k as usize {
+                0 => 5,
+                total => total.clamp(4, 20),
+            }
+        };
         Self {
             persona_aware: true,
             share_threshold_user: core.rag_share_threshold_user,
             share_threshold_char: core.rag_share_threshold_char,
             share_threshold_rama: core.rag_share_threshold_rama,
-            max_memories: core.rag_max_memories as usize,
+            max_memories,
             max_summary_chars: core.rag_max_summary_chars as usize,
             include_graph_entities: core.rag_include_graph_entities,
         }
@@ -120,6 +136,223 @@ pub fn filter_by_persona<'a>(
         .collect()
 }
 
+/// 渲染单条记忆单元正文（`memory_context` 中一条的文本，不含编号）。
+///
+/// 规则:
+/// - 摘要中的换行替换为空格、回车去除，保证单元单行；
+/// - 超过 `max_chars` 截断并追加省略号（省略号计入上限）；
+/// - 层前缀 `(L1)` / `(L2)`，未知层为 `(?)`；末尾追加两位小数的融合分。
+///
+/// 参数:
+/// - `layer`: 文档层标识（`"l1"` / `"l2"`）。
+/// - `summary`: 记忆摘要原文。
+/// - `score`: 融合分。
+/// - `max_chars`: 摘要字符上限。
+///
+/// 返回:
+/// - `"{层前缀} {摘要} [score={分}]"`。
+pub fn format_memory_unit_text(layer: &str, summary: &str, score: f64, max_chars: usize) -> String {
+    let prefix = match layer {
+        "l1" => "(L1)",
+        "l2" => "(L2)",
+        _ => "(?)",
+    };
+
+    let mut summary = summary.replace('\n', " ").replace('\r', "");
+    if summary.chars().count() > max_chars {
+        summary = summary.chars().take(max_chars).collect::<String>();
+        summary.push('…');
+    }
+
+    format!("{prefix} {summary} [score={score:.2}]")
+}
+
+// =========================================================
+// L1 注入行（时段 + 摘要 + 实体槽位）
+// =========================================================
+
+/// L1 行在截断时给摘要保留的最小字符数。
+const L1_MIN_SUMMARY_CHARS: usize = 12;
+
+/// 实体段引导符（`。实体：`，4 字符）。
+const ENTITY_LEAD: &str = "。实体：";
+
+/// `context_json` 的实体分类对象。
+///
+/// 字段约定:
+/// - `persons` / `works` / `numbers`: 专名、作品名与数字，按数组顺序渲染；
+/// - 缺字段按空数组处理；任一元素非字符串时整体回退为空（不猜测类型）。
+#[derive(Debug, Default, Deserialize)]
+struct EntitySlots {
+    #[serde(default)]
+    persons: Vec<String>,
+    #[serde(default)]
+    works: Vec<String>,
+    #[serde(default)]
+    numbers: Vec<String>,
+}
+
+/// `context_json` 顶层容器：只读取 `entities`，其余字段（如 `chat_partners`）忽略。
+#[derive(Debug, Default, Deserialize)]
+struct ContextEntities {
+    #[serde(default)]
+    entities: Option<EntitySlots>,
+}
+
+impl EntitySlots {
+    /// 三类实体依次拼接为 `A、B、42`（去空、去重、保持出现顺序）。
+    fn render(&self) -> String {
+        let mut rendered: Vec<String> = Vec::new();
+        for item in self
+            .persons
+            .iter()
+            .chain(self.works.iter())
+            .chain(self.numbers.iter())
+        {
+            let item = single_line(item);
+            if item.is_empty() || rendered.iter().any(|existing| existing == &item) {
+                continue;
+            }
+            rendered.push(item);
+        }
+        rendered.join("、")
+    }
+}
+
+/// 解析 `context_json` 中的实体槽位（非法 JSON / 缺字段 → 全空）。
+fn parse_entity_slots(context_json: Option<&str>) -> EntitySlots {
+    context_json
+        .and_then(|json| serde_json::from_str::<ContextEntities>(json).ok())
+        .and_then(|context| context.entities)
+        .unwrap_or_default()
+}
+
+/// 归一为单行（换行替换为空格、回车去除）。
+fn single_line(text: &str) -> String {
+    text.replace('\n', " ").replace('\r', "").trim().to_string()
+}
+
+/// 渲染 L1 记忆单元正文（时段 + 摘要 + 氛围 + 实体槽位）。
+///
+/// 规则:
+/// - 基础格式 `(L1) {摘要}`；有时段时为 `(L1) {时段} — {摘要}`；
+/// - 依次追加 `。氛围：{氛围}`（有值）与 `。实体：{实体}`（有值）；
+/// - 末尾追加两位小数的融合分 ` [score={分}]`；
+/// - 总长不超过 `max_chars`：超限先丢氛围，仍超限再截摘要（保留时段、实体与分数），
+///   实体本身挤压摘要空间时先截实体并加省略号；
+/// - 摘要与氛围去换行，保证单元单行。
+///
+/// 参数:
+/// - `time_period`: 时间段（清晨/上午/…；`None` 或空白不渲染）。
+/// - `summary`: L1 摘要原文。
+/// - `atmosphere`: 气氛描述（`None` 或空白不渲染）。
+/// - `context_json`: L1 分组上下文 JSON（读取其中的 `entities`）。
+/// - `score`: 融合分。
+/// - `max_chars`: 单元总字符上限。
+///
+/// 返回:
+/// - 单行单元正文；`max_chars = 0` 时为空串。
+pub fn format_l1_memory_unit_text(
+    time_period: Option<&str>,
+    summary: &str,
+    atmosphere: Option<&str>,
+    context_json: Option<&str>,
+    score: f64,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+
+    let summary = single_line(summary);
+    let atmosphere = atmosphere.map(single_line).filter(|text| !text.is_empty());
+    let mut entities = parse_entity_slots(context_json).render();
+    let prefix = match time_period.map(single_line).filter(|time| !time.is_empty()) {
+        Some(time) => format!("(L1) {time} — "),
+        None => "(L1) ".to_string(),
+    };
+    let suffix = format!(" [score={score:.2}]");
+
+    // 1. 完整形态放得下 → 直接返回
+    let full = assemble_l1_line(&prefix, &summary, atmosphere.as_deref(), &entities, &suffix);
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+
+    // 2. 丢氛围后放得下 → 保留摘要与实体
+    let without_atmosphere = assemble_l1_line(&prefix, &summary, None, &entities, &suffix);
+    if without_atmosphere.chars().count() <= max_chars {
+        return without_atmosphere;
+    }
+
+    // 3. 截摘要：保留时段、实体与分数
+    let mut available =
+        max_chars.saturating_sub(prefix.chars().count() + l1_tail_chars(&entities, &suffix));
+    if available < L1_MIN_SUMMARY_CHARS && !entities.is_empty() {
+        // 实体挤压摘要空间 → 先截实体，为摘要留出下限
+        entities = shrink_entities(&entities, &prefix, &suffix, max_chars);
+        available =
+            max_chars.saturating_sub(prefix.chars().count() + l1_tail_chars(&entities, &suffix));
+    }
+    let summary = ramaria_core::text::truncate_chars(&summary, available);
+
+    let text = assemble_l1_line(&prefix, &summary, None, &entities, &suffix);
+    // 极端配置（上限小于固定部分）仍保证总长约束
+    if text.chars().count() > max_chars {
+        ramaria_core::text::truncate_chars(&text, max_chars)
+    } else {
+        text
+    }
+}
+
+/// 摘要之后的固定尾段字符数（实体段 + 分数后缀）。
+fn l1_tail_chars(entities: &str, suffix: &str) -> usize {
+    let entity_chars = if entities.is_empty() {
+        0
+    } else {
+        ENTITY_LEAD.chars().count() + entities.chars().count()
+    };
+    entity_chars + suffix.chars().count()
+}
+
+/// 截短实体段，使摘要至少保留 [`L1_MIN_SUMMARY_CHARS`] 字符。
+fn shrink_entities(entities: &str, prefix: &str, suffix: &str, max_chars: usize) -> String {
+    // 预算 = 总上限 − 前缀 − 分数 − 摘要下限（含省略号）− 实体引导符
+    let budget = max_chars
+        .saturating_sub(prefix.chars().count() + suffix.chars().count() + L1_MIN_SUMMARY_CHARS + 1)
+        .saturating_sub(ENTITY_LEAD.chars().count());
+    if budget <= 1 {
+        return String::new();
+    }
+    format!(
+        "{}…",
+        ramaria_core::text::truncate_chars_bare(entities, budget - 1)
+    )
+}
+
+/// 拼接 L1 行（各段已归一为单行）。
+fn assemble_l1_line(
+    prefix: &str,
+    summary: &str,
+    atmosphere: Option<&str>,
+    entities: &str,
+    suffix: &str,
+) -> String {
+    let mut text = String::with_capacity(prefix.len() + summary.len() + suffix.len() + 32);
+    text.push_str(prefix);
+    text.push_str(summary);
+    if let Some(atmosphere) = atmosphere {
+        text.push_str("。氛围：");
+        text.push_str(atmosphere);
+    }
+    if !entities.is_empty() {
+        text.push_str(ENTITY_LEAD);
+        text.push_str(entities);
+    }
+    text.push_str(suffix);
+    text
+}
+
 /// 将过滤后的检索结果格式化为上下文文本（供 System Prompt Block C 使用）。
 ///
 /// 格式:
@@ -142,27 +375,66 @@ pub fn format_context_text(results: &[&SearchResult], config: &RagConfig) -> Str
             break;
         }
 
-        let prefix = match result.layer.as_str() {
-            "l1" => "(L1)",
-            "l2" => "(L2)",
-            _ => "(?)",
-        };
-
-        let mut summary = result.doc_summary.replace('\n', " ").replace('\r', "");
-        if summary.chars().count() > config.max_summary_chars {
-            summary = summary
-                .chars()
-                .take(config.max_summary_chars)
-                .collect::<String>();
-            summary.push('…');
-        }
-
-        let score_info = format!(" [score={:.2}]", result.rrf_score);
-
-        lines.push(format!("{}. {} {}{}", i + 1, prefix, summary, score_info));
+        let line = format_memory_unit_text(
+            &result.layer,
+            &result.doc_summary,
+            result.rrf_score,
+            config.max_summary_chars,
+        );
+        lines.push(format!("{}. {}", i + 1, line));
     }
 
     lines.join("\n")
+}
+
+/// 按层配额截断过滤后的检索结果。
+///
+/// 规则:
+/// - 保持输入顺序（调用方已按衰减后分数降序传入）；
+/// - L1 最多 `l1_k` 条、L2 最多 `l2_k` 条；
+/// - 图谱实体与未知层放行，最终由 `max_memories` 总 cap 约束；
+/// - 超配额条目按顺序记入返回的丢弃清单（id + 丢弃时刻分数）。
+///
+/// 参数:
+/// - `filtered`: Persona-Aware 过滤后的结果引用（分数降序）。
+/// - `l1_k`: L1 允许的最大条数。
+/// - `l2_k`: L2 允许的最大条数。
+///
+/// 返回:
+/// - 保留结果与 `(文档 id, 分数)` 形式的超配额清单。
+pub(crate) fn apply_layer_quotas(
+    filtered: Vec<&SearchResult>,
+    l1_k: usize,
+    l2_k: usize,
+) -> (Vec<&SearchResult>, Vec<(String, f64)>) {
+    let mut kept = Vec::with_capacity(filtered.len());
+    let mut dropped = Vec::new();
+    let mut l1_used = 0usize;
+    let mut l2_used = 0usize;
+
+    for result in filtered {
+        let within = match result.layer.as_str() {
+            "l1" if l1_used >= l1_k => false,
+            "l2" if l2_used >= l2_k => false,
+            "l1" => {
+                l1_used += 1;
+                true
+            }
+            "l2" => {
+                l2_used += 1;
+                true
+            }
+            // 图谱实体无独立配额：放行后由总 cap 统一约束
+            _ => true,
+        };
+        if within {
+            kept.push(result);
+        } else {
+            dropped.push((result.doc_id.to_string(), result.rrf_score));
+        }
+    }
+
+    (kept, dropped)
 }
 
 // =========================================================
@@ -170,241 +442,4 @@ pub fn format_context_text(results: &[&SearchResult], config: &RagConfig) -> Str
 // =========================================================
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bm25::DocId;
-
-    /// 默认 core 检索配置组装后的 RagConfig 与 `RagConfig::default()` 一致（行为等价）。
-    #[test]
-    fn from_retrieval_config_default_equals_rag_default() {
-        let mapped = RagConfig::from_retrieval_config(&RetrievalConfig::default());
-        let base = RagConfig::default();
-        assert_eq!(mapped.persona_aware, base.persona_aware);
-        assert_eq!(mapped.share_threshold_user, base.share_threshold_user);
-        assert_eq!(mapped.share_threshold_char, base.share_threshold_char);
-        assert_eq!(mapped.share_threshold_rama, base.share_threshold_rama);
-        assert_eq!(mapped.max_memories, base.max_memories);
-        assert_eq!(mapped.max_summary_chars, base.max_summary_chars);
-        assert_eq!(mapped.include_graph_entities, base.include_graph_entities);
-    }
-
-    /// 显式修改 core 的 `rag_*` 字段 → 组装后的 RagConfig 真实生效（独立于其它路）。
-    #[test]
-    fn from_retrieval_config_maps_rag_fields() {
-        let core = RetrievalConfig {
-            rag_max_memories: 2,
-            rag_max_summary_chars: 40,
-            rag_share_threshold_user: 0.9,
-            rag_share_threshold_char: 0.8,
-            rag_share_threshold_rama: 0.1,
-            rag_include_graph_entities: false,
-            ..Default::default()
-        };
-
-        let mapped = RagConfig::from_retrieval_config(&core);
-        assert_eq!(mapped.max_memories, 2);
-        assert_eq!(mapped.max_summary_chars, 40);
-        assert_eq!(mapped.share_threshold_user, 0.9);
-        assert_eq!(mapped.share_threshold_char, 0.8);
-        assert_eq!(mapped.share_threshold_rama, 0.1);
-        assert!(!mapped.include_graph_entities);
-    }
-
-    fn make_test_result(
-        summary: &str,
-        layer: &str,
-        share: Option<f64>,
-        score: f64,
-    ) -> SearchResult {
-        SearchResult {
-            doc_id: if layer == "l1" {
-                DocId::L1(uuid::Uuid::new_v4())
-            } else {
-                DocId::L2(1)
-            },
-            layer: layer.to_string(),
-            rrf_score: score,
-            bm25_score: Some(score),
-            vector_score: None,
-            graph_score: None,
-            persona_uid: Some("user-0001".to_string()),
-            share,
-            created_at: 1000,
-            last_accessed_at: None,
-            doc_summary: summary.to_string(),
-        }
-    }
-
-    // ---- PersonaKind ----
-
-    #[test]
-    fn persona_kind_from_uid() {
-        assert_eq!(PersonaKind::from_uid("rama-0001"), PersonaKind::Rama);
-        assert_eq!(PersonaKind::from_uid("user-0001"), PersonaKind::User);
-        assert_eq!(PersonaKind::from_uid("char-0003"), PersonaKind::Char);
-        assert_eq!(PersonaKind::from_uid("oc-0001"), PersonaKind::Oc);
-        assert_eq!(PersonaKind::from_uid("hist-0002"), PersonaKind::Hist);
-        // 未知前缀保守回退为 Char
-        assert_eq!(PersonaKind::from_uid("unknown-0001"), PersonaKind::Char);
-    }
-
-    #[test]
-    fn persona_min_share() {
-        let config = RagConfig::default();
-        // Rama 全量 by default (0.0)
-        assert!(
-            (PersonaKind::Rama.min_share(
-                config.share_threshold_rama,
-                config.share_threshold_user,
-                config.share_threshold_char
-            ) - 0.0)
-                .abs()
-                < f64::EPSILON
-        );
-        assert!(
-            (PersonaKind::User.min_share(
-                config.share_threshold_rama,
-                config.share_threshold_user,
-                config.share_threshold_char
-            ) - 0.3)
-                .abs()
-                < f64::EPSILON
-        );
-        // Char/Anim/Oc/Hist all use char_threshold
-        for kind in [
-            PersonaKind::Char,
-            PersonaKind::Anim,
-            PersonaKind::Oc,
-            PersonaKind::Hist,
-        ] {
-            assert!(
-                (kind.min_share(
-                    config.share_threshold_rama,
-                    config.share_threshold_user,
-                    config.share_threshold_char
-                ) - 0.5)
-                    .abs()
-                    < f64::EPSILON
-            );
-        }
-    }
-
-    // ---- filter_by_persona ----
-
-    #[test]
-    fn filter_rama_sees_all() {
-        let config = RagConfig::default();
-        let results = vec![
-            make_test_result("私密内容", "l2", Some(0.1), 0.9),
-            make_test_result("公开内容", "l2", Some(0.9), 0.8),
-            make_test_result("L1无share", "l1", None, 0.7),
-        ];
-        let filtered = filter_by_persona(&results, PersonaKind::Rama, &config);
-        assert_eq!(filtered.len(), 3);
-    }
-
-    #[test]
-    fn filter_user_hides_low_share() {
-        let config = RagConfig::default();
-        let results = vec![
-            make_test_result("私密", "l2", Some(0.1), 0.9), // share=0.1 < 0.3 → 过滤
-            make_test_result("公开", "l2", Some(0.5), 0.8), // share=0.5 ≥ 0.3 → 保留
-            make_test_result("L1", "l1", None, 0.7),        // no share → 保留
-        ];
-        let filtered = filter_by_persona(&results, PersonaKind::User, &config);
-        assert_eq!(filtered.len(), 2);
-        assert!(!filtered.iter().any(|r| r.doc_summary == "私密"));
-    }
-
-    #[test]
-    fn filter_character_strict() {
-        let config = RagConfig::default();
-        let results = vec![
-            make_test_result("私密", "l2", Some(0.3), 0.9), // 0.3 < 0.5 → 过滤
-            make_test_result("公开", "l2", Some(0.7), 0.8), // 0.7 ≥ 0.5 → 保留
-        ];
-        let filtered = filter_by_persona(&results, PersonaKind::Char, &config);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].doc_summary, "公开");
-    }
-
-    #[test]
-    fn filter_disabled_persona_aware() {
-        let config = RagConfig {
-            persona_aware: false,
-            ..Default::default()
-        };
-
-        let results = vec![make_test_result("超私密", "l2", Some(0.01), 0.9)];
-        let filtered = filter_by_persona(&results, PersonaKind::Char, &config);
-        assert_eq!(filtered.len(), 1);
-    }
-
-    #[test]
-    fn filter_share_threshold_boundary() {
-        let config = RagConfig::default();
-        // share = 0.3 刚好在 user 阈值上
-        let results = vec![make_test_result("边界", "l2", Some(0.3), 0.9)];
-        let filtered = filter_by_persona(&results, PersonaKind::User, &config);
-        assert_eq!(filtered.len(), 1);
-    }
-
-    // ---- format_context_text ----
-
-    #[test]
-    fn format_context_produces_structured_output() {
-        let config = RagConfig::default();
-        let r1 = make_test_result("今天学习了Rust", "l1", None, 0.9);
-        let r2 = make_test_result("完成Rust项目", "l2", Some(0.8), 0.85);
-        let results = vec![&r1, &r2];
-        let text = format_context_text(&results, &config);
-        assert!(text.contains("[相关记忆]"));
-        assert!(text.contains("(L1)"));
-        assert!(text.contains("(L2)"));
-        assert!(text.contains("今天学习了Rust"));
-        assert!(text.contains("完成Rust项目"));
-    }
-
-    #[test]
-    fn format_context_empty() {
-        let config = RagConfig::default();
-        let empty: Vec<&SearchResult> = vec![];
-        let text = format_context_text(&empty, &config);
-        assert!(text.contains("（无）"));
-    }
-
-    #[test]
-    fn format_context_max_memories() {
-        let config = RagConfig {
-            max_memories: 2,
-            ..Default::default()
-        };
-
-        let results: Vec<SearchResult> = (0..5)
-            .map(|i| make_test_result(&format!("文档{}", i), "l1", None, 1.0 - i as f64 * 0.1))
-            .collect();
-        let refs: Vec<&SearchResult> = results.iter().collect();
-        let text = format_context_text(&refs, &config);
-
-        // 应有 2 条文档
-        assert!(text.contains("1. "));
-        assert!(text.contains("2. "));
-        assert!(!text.contains("3. "));
-    }
-
-    #[test]
-    fn format_context_long_summary_truncation() {
-        let config = RagConfig {
-            max_summary_chars: 10,
-            ..Default::default()
-        };
-
-        let long = "这是一段非常长的描述文本需要被截断";
-        let r = make_test_result(long, "l1", None, 0.9);
-        let results = vec![&r];
-        let text = format_context_text(&results, &config);
-
-        // 截断后后应有省略号
-        assert!(text.contains('…'));
-    }
-}
+mod tests;

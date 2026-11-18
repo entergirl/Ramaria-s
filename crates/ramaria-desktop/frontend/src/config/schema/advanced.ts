@@ -49,8 +49,16 @@ export const ADVANCED_GROUPS: SettingGroup[] = [
     fields: [
       num(['retrieval', 'l0_window_size'], 'L0 滑动窗口', { min: 1, unit: '条' }),
       num(['retrieval', 'l0_retrieve_top_k'], 'L0 检索条数', { min: 0, unit: '条' }),
-      num(['retrieval', 'l1_retrieve_top_k'], 'L1 检索条数', { min: 0, unit: '条' }),
-      num(['retrieval', 'l2_retrieve_top_k'], 'L2 检索条数', { min: 0, unit: '条' }),
+      num(['retrieval', 'l1_retrieve_top_k'], 'L1 检索条数', {
+        min: 0,
+        unit: '条',
+        hint: '0 = 按脉络层预算自动估算（4–20）。',
+      }),
+      num(['retrieval', 'l2_retrieve_top_k'], 'L2 检索条数', {
+        min: 0,
+        unit: '条',
+        hint: '0 = 按脉络层预算自动估算（4–20）。',
+      }),
       num(['retrieval', 'similarity_threshold'], '相似度阈值', {
         min: 0,
         max: 1,
@@ -72,8 +80,17 @@ export const ADVANCED_GROUPS: SettingGroup[] = [
       num(['retrieval', 'retrieval_weight_l1'], 'L1 排序权重', { min: 0, step: 0.1 }),
       toggle(['retrieval', 'narrative_weighted'], '脉络加权注入', '关闭后取最近 N 条。'),
       num(['retrieval', 'narrative_top_k'], '脉络注入条数', { min: 0, unit: '条' }),
-      num(['retrieval', 'rag_max_memories'], 'RAG 上下文条数', { min: 0, unit: '条' }),
+      num(['retrieval', 'rag_max_memories'], 'RAG 上下文条数', {
+        min: 0,
+        unit: '条',
+        hint: '0 = 跟随 L1 + L2 配额（4–20）。',
+      }),
       num(['retrieval', 'rag_max_summary_chars'], '单条摘要字符上限', { min: 0, unit: '字符' }),
+      num(['retrieval', 'memory_layer_budget_chars'], '脉络层字符预算', {
+        min: 0,
+        unit: '字符',
+        hint: '评测条件的 max_chars 覆盖此值；产品与评测同源。',
+      }),
       num(['retrieval', 'rag_share_threshold_user'], 'Persona-Aware user 阈值', {
         min: 0,
         max: 1,
@@ -224,8 +241,17 @@ export const ADVANCED_GROUPS: SettingGroup[] = [
       toggle(['utt', 'enabled'], '启用原文通道', '关闭后不注入原文片段。'),
       num(['utt', 'theta_gap_minutes'], '切分时间间隙', { min: 1, unit: '分钟' }),
       num(['utt', 'max_msgs_per_block'], '单块最大消息数', { min: 1, unit: '条' }),
-      num(['utt', 'retrieve_top_k'], '检索块数 top_k', { min: 0, unit: '块' }),
+      num(['utt', 'retrieve_top_k'], '检索块数 top_k', {
+        min: 0,
+        unit: '块',
+        hint: '0 = 按原文片段预算自动估算（4–20）。',
+      }),
       num(['utt', 'max_block_chars'], '注入字符预算', { min: 50, unit: '字符' }),
+      num(['utt', 'excerpt_max_chars'], 'L1 区间片段上限', {
+        min: 0,
+        unit: '字符',
+        hint: '0 = 不注入区间片段。',
+      }),
       whitelist(
         ['utt', 'persona_kind_whitelist'],
         '原文白名单（人格类型）',

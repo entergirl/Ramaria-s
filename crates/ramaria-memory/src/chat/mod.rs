@@ -24,9 +24,11 @@ pub use examples::load_examples_for_input;
 pub use material::{
     CHANNEL_GROUP_DECLARATION, CHANNEL_SEGMENT_DECLARATION, CHANNEL_STICKER_DECLARATION,
     LoadedPromptMaterial, MaterialLoadMask, PromptMaterialInputs, RecentStateConfig, SegmentStyle,
-    build_system_prompt, load_prompt_material,
+    build_system_prompt, build_system_prompt_with_memory, load_prompt_material,
 };
 pub use narrative::{NarrativeMaterial, format_l1_as_context_line, load_narrative_material};
 pub use persona_fallback::load_persona_toml_prompt;
 pub use recent_state::RecentMood;
 pub use time::now_timestamp_str;
+
+pub use crate::prompt::memory_select::{MemoryUnit, MemoryUnitKind};

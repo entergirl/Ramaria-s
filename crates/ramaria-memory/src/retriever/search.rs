@@ -323,7 +323,7 @@ impl Retriever {
         // ---- RRF 融合 ----
         // 通道缺席不产生惩罚项；权重按通道身份取值（修复"向量缺席时图谱按 bm25_weight 计权"）。
         // 融合阶段即按本次请求的 top_k 截断：否则 RrfConfig 的默认 top_k（5）会把
-        // core 配置的 l1_retrieve_top_k（如 12）静默截断。
+        // 召回层解析出的条数配额（L1 + L2）静默截断。
         let mut rrf_config = self.config.rrf.clone();
         rrf_config.top_k = request.top_k;
 

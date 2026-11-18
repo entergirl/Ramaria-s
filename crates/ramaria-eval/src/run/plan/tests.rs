@@ -312,6 +312,9 @@ fn counts_matrix() -> RunMatrix {
             budgets: vec![800, 1600],
             question_limit: Some(3),
             question_sample: Some(2),
+            fold_total: None,
+            fold_indices: None,
+            config_overrides: Default::default(),
             strict_isolation: false,
             retry_limit: 1,
         },
@@ -369,7 +372,7 @@ fn plan_counts_match_planned_items() {
     // 与运行器口径逐数对比：同一份档位按抽样过滤后再枚举题目。
     let mut sampled = tiers.clone();
     for tier in &mut sampled {
-        let (indices, _) = sample_tier(&tier.manifest.tier.id, &tier.rows, 2);
+        let (indices, _) = sample_tier(&tier.manifest.tier.id, &tier.rows, 2, None);
         let mut mask = vec![false; tier.rows.len()];
         for index in indices {
             mask[index] = true;
@@ -382,5 +385,40 @@ fn plan_counts_match_planned_items() {
         plan_items(&sampled, matrix.run.question_limit).len(),
         "计划题数应与 plan_items 一致"
     );
+    cleanup(&dir);
+}
+
+/// 声明折号时计划题数只计选中折。
+#[test]
+fn plan_counts_follow_selected_folds() {
+    let dir = temp_dir("counts-folds");
+    let tier_dir = write_tier(
+        &dir,
+        "u1-m1",
+        &[
+            row("user-1", "q0", &["m1"]),
+            row("user-1", "q1", &["m1"]),
+            row("user-2", "q2", &["m2"]),
+            row("user-2", "q3", &["m2"]),
+            row("user-3", "q4", &["m3"]),
+            row("user-3", "q5", &["m3"]),
+        ],
+    );
+    let mut matrix = counts_matrix();
+    matrix.run.tiers = vec!["u1-m1".to_string()];
+    matrix.run.question_limit = None;
+    matrix.run.question_sample = Some(6);
+    matrix.run.fold_total = Some(3);
+    matrix.run.fold_indices = Some(vec![0, 1]);
+    let tiers = vec![BaselineTier::load(&tier_dir).expect("档位应可加载")];
+
+    let counts = plan_counts(&matrix, &tiers);
+
+    assert_eq!(
+        counts.per_tier,
+        vec![("u1-m1".to_string(), 4)],
+        "六题三折取两折应计划四题"
+    );
+    assert_eq!(counts.questions, 4);
     cleanup(&dir);
 }

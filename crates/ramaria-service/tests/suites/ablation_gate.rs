@@ -28,9 +28,9 @@
 //! | S_narrative | None | - | - | - | - | ✓ | ✓ |
 //!
 //! 说明（测试锁定的既有边界语义，见各用例注释）:
-//! - RAG 摘要真体经 `ChatRequest.memory_context` 注入；system_prompt 内
-//!   `## 相关历史记忆` 子段仅渲染占位（运行路径 PromptContext.memory_context
-//!   恒 None）。I_* 与 B1 的 memory_context 均应为 Some。
+//! - RAG 摘要真体经 `ChatRequest.memory_context` 注入（脉络层选择后渲染为
+//!   `[相关记忆]` 文本），system_prompt 不再渲染 `## 相关历史记忆` 子段与占位。
+//!   I_* 与 B1 的 memory_context 均应为 Some。
 //! - 表达层对话示例（`## 对话示例`）在"记忆检索命中"时被既有业务规则跳过
 //!   （示例是记忆未命中的风格兜底）：I_expression（RAG 命中）无示例、S_expression
 //!   （去 RAG）注入示例。该差异源于 examples 的命中互斥语义，不构成层错位。
@@ -447,9 +447,16 @@ async fn b1_anchor_has_rag_base_only() {
         .as_deref()
         .expect("B1 memory_rag=true → memory_context 应有内容");
     assert!(rag.contains("科幻电影"), "RAG 摘要含事实: {rag}");
-    // system_prompt 内相关历史记忆子段只渲染占位标题
+    // RAG 摘要经 ChatRequest.memory_context 注入，系统提示不再渲染相关记忆子段与占位
     assert!(prompt.contains("# 记忆（脉络层）"), "B1 记忆块存在");
-    assert!(prompt.contains("## 相关历史记忆"), "B1 渲染记忆子段标题");
+    assert!(
+        !prompt.contains("## 相关历史记忆"),
+        "B1 不应再渲染相关记忆子段（召回已分流到 memory_context）"
+    );
+    assert!(
+        !prompt.contains("（无相关记忆）"),
+        "B1 有召回候选时不应渲染无相关记忆占位"
+    );
     // 无专属层
     for (_, feature) in LAYER_FEATURES {
         assert!(

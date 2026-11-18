@@ -37,10 +37,13 @@ pub const SAMPLE_SCHEMA_VERSION: u32 = 1;
 /// 抽样规格。
 ///
 /// 字段约定:
-/// - `per_tier`: 每个档位的抽样预算（题数），必须大于 0。
+/// - `per_tier`: 每个档位的抽样预算（题数），必须大于 0；
+/// - `fold_total`: 折分总数；`None` 表示不分折（旧记录形态）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SampleSpec {
     pub per_tier: usize,
+    #[serde(default)]
+    pub fold_total: Option<u32>,
 }
 
 /// 一个分层的抽样统计。
@@ -63,7 +66,8 @@ pub struct StratumSample {
 /// - `tier`: 档位标识；
 /// - `total` / `selected`: 档位题数与抽中题数；
 /// - `strata`: 分层统计，按层键升序；
-/// - `question_ids`: 抽中题号，保持 qa.jsonl 原顺序。
+/// - `question_ids`: 抽中题号，保持 qa.jsonl 原顺序；
+/// - `folds`: 与 `question_ids` 等长的折号；不分折时为空。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierSample {
     pub tier: String,
@@ -71,6 +75,8 @@ pub struct TierSample {
     pub selected: usize,
     pub strata: Vec<StratumSample>,
     pub question_ids: Vec<String>,
+    #[serde(default)]
+    pub folds: Vec<u32>,
 }
 
 /// 整个运行的抽样记录（`sample.json`）。
@@ -107,12 +113,20 @@ pub(crate) struct AppliedSample {
 /// 参数:
 /// - `tier`: 档位标识（写入报告）；
 /// - `rows`: 档位全部题目，顺序即 qa.jsonl 顺序；
-/// - `budget`: 抽样预算，大于等于题数时全选。
+/// - `budget`: 抽样预算，大于等于题数时全选；
+/// - `fold_total`: 折分总数；`None` 表示不分折。
 ///
 /// 返回:
 /// - 保留的行下标（升序，指向 `rows`）与档位报告；
-/// - 层内按题号字典序等距取题，报告中的题号保持原文件顺序。
-pub fn sample_tier(tier: &str, rows: &[QrelsRow], budget: usize) -> (Vec<usize>, TierSample) {
+/// - 层内按题号字典序等距取题，报告中的题号保持原文件顺序；
+/// - 分折时按选中顺序（行下标升序）以 `position % fold_total` 赋折号，
+///   `folds` 与 `question_ids` 逐题对应。
+pub fn sample_tier(
+    tier: &str,
+    rows: &[QrelsRow],
+    budget: usize,
+    fold_total: Option<u32>,
+) -> (Vec<usize>, TierSample) {
     let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (index, row) in rows.iter().enumerate() {
         groups
@@ -150,18 +164,40 @@ pub fn sample_tier(tier: &str, rows: &[QrelsRow], budget: usize) -> (Vec<usize>,
     }
     selected.sort_unstable();
 
-    let question_ids = selected
+    let question_ids: Vec<String> = selected
         .iter()
         .map(|index| rows[*index].question_id.clone())
         .collect();
+    let folds = fold_assignments(question_ids.len(), fold_total);
     let sample = TierSample {
         tier: tier.to_string(),
         total: rows.len(),
         selected: selected.len(),
         strata,
         question_ids,
+        folds,
     };
     (selected, sample)
+}
+
+/// 按选中顺序分配折号：`position % fold_total`。
+fn fold_assignments(selected: usize, fold_total: Option<u32>) -> Vec<u32> {
+    match fold_total {
+        Some(total) if total > 0 => (0..selected)
+            .map(|position| (position % total as usize) as u32)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 选中列表按位置分折后的保留题数。
+///
+/// 说明: 与 [`fold_assignments`] 同一规则；供计划规模与运行过滤共用，
+/// 避免两处各自推导折号。
+pub(crate) fn kept_in_folds(selected: usize, fold_total: u32, fold_indices: &[u32]) -> usize {
+    (0..selected)
+        .filter(|position| fold_indices.contains(&((*position % fold_total as usize) as u32)))
+        .count()
 }
 
 /// 类别签名：排序后以 `-` 连接；空类别记 `none`。
@@ -266,13 +302,17 @@ fn allocate(strata: &mut [StratumSample], budget: usize) {
 /// 按矩阵的抽样预算过滤各档位题目。
 ///
 /// 参数:
-/// - `matrix`: 当前矩阵（提供 `run.question_sample`）；
+/// - `matrix`: 当前矩阵（提供 `run.question_sample` 与折分字段）；
 /// - `root`: 运行根目录（`sample.json` 所在）；
 /// - `tiers`: 已加载的档位，就地过滤为抽样题集。
 ///
 /// 返回:
 /// - 待写报告（沿用既有记录时为 `None`）与每档提示行；
 /// - 既有记录与当前规格 / 题数不一致、题号缺失返回 `Validation`。
+///
+/// 说明:
+/// - `sample.json` 始终记录完整抽样结果（含全部折号）；
+/// - 声明折号时只把选中折的题交给运行器，记录本身不改。
 pub(crate) fn apply(
     matrix: &RunMatrix,
     root: &Path,
@@ -284,10 +324,13 @@ pub(crate) fn apply(
             lines: Vec::new(),
         });
     };
-    let spec = SampleSpec { per_tier: budget };
+    let spec = SampleSpec {
+        per_tier: budget,
+        fold_total: matrix.run.fold_total,
+    };
     let existing = load(root)?;
     if let Some(report) = &existing {
-        check_spec(report.spec, spec)?;
+        check_spec(report.spec, spec, &root.join(SAMPLE_FILE))?;
     }
 
     let mut fresh = SampleReport {
@@ -314,13 +357,33 @@ pub(crate) fn apply(
             ),
             None => None,
         };
-        let sample = apply_tier(&tier_id, &mut tier.rows, budget, record)?;
-        lines.push(format!(
-            "档位 {tier_id}: 抽样 {}/{}（分层 {}）",
-            sample.selected,
-            sample.total,
-            sample.strata.len()
-        ));
+        let sample = apply_tier(
+            &tier_id,
+            &mut tier.rows,
+            budget,
+            matrix.run.fold_total,
+            record,
+        )?;
+        let line = match (
+            matrix.run.fold_total,
+            matrix.run.fold_indices.as_deref(),
+            sample.folds.is_empty(),
+        ) {
+            (Some(_), Some(indices), false) => {
+                let kept = retain_folds(&mut tier.rows, &sample, indices);
+                format!(
+                    "档位 {tier_id}: 运行折 {:?} -> {kept}/{}",
+                    indices, sample.selected
+                )
+            }
+            _ => format!(
+                "档位 {tier_id}: 抽样 {}/{}（分层 {}）",
+                sample.selected,
+                sample.total,
+                sample.strata.len()
+            ),
+        };
+        lines.push(line);
         if existing.is_none() {
             fresh.tiers.push(sample);
         }
@@ -336,15 +399,17 @@ pub(crate) fn apply(
 ///
 /// 说明:
 /// - 复用前校验记录题数、选中数与当前档位一致，题号缺失报错并带上题号；
-/// - 现场抽样按行下标过滤，重复题号也不会多选。
+/// - 现场抽样按行下标过滤，重复题号也不会多选；
+/// - 折号只随记录落盘，运行题集由 [`retain_folds`] 二次过滤。
 fn apply_tier(
     tier: &str,
     rows: &mut Vec<QrelsRow>,
     budget: usize,
+    fold_total: Option<u32>,
     record: Option<&TierSample>,
 ) -> RamariaResult<TierSample> {
     let Some(record) = record else {
-        let (indices, sample) = sample_tier(tier, rows, budget);
+        let (indices, sample) = sample_tier(tier, rows, budget, fold_total);
         let mut mask = vec![false; rows.len()];
         for index in indices {
             if let Some(slot) = mask.get_mut(index) {
@@ -383,15 +448,40 @@ fn apply_tier(
     Ok(record.clone())
 }
 
-/// 规格一致性：只比对每档预算，不一致直接报错。
-fn check_spec(existing: SampleSpec, current: SampleSpec) -> RamariaResult<()> {
+/// 按折号过滤运行题集，返回保留题数。
+///
+/// 说明: 折号来自抽样记录（与题号等长）；题号重复时只要任一折命中即保留，
+/// 与抽样阶段按题号集合过滤的口径一致。
+fn retain_folds(rows: &mut Vec<QrelsRow>, record: &TierSample, indices: &[u32]) -> usize {
+    let keep: HashSet<&str> = record
+        .question_ids
+        .iter()
+        .zip(record.folds.iter())
+        .filter(|(_, fold)| indices.contains(fold))
+        .map(|(question_id, _)| question_id.as_str())
+        .collect();
+    rows.retain(|row| keep.contains(row.question_id.as_str()));
+    rows.len()
+}
+
+/// 规格一致性：比对每档预算与折分总数，不一致直接报错。
+fn check_spec(existing: SampleSpec, current: SampleSpec, path: &Path) -> RamariaResult<()> {
     if existing != current {
         return Err(RamariaError::validation(format!(
-            "抽样规格与既有运行不一致（既有 {} / 当前 {}）",
-            existing.per_tier, current.per_tier
+            "抽样规格与既有运行不一致（per_tier 既有 {} / 当前 {}，fold_total 既有 {} / 当前 {}；请删除 {} 后重跑）",
+            existing.per_tier,
+            current.per_tier,
+            fold_label(existing.fold_total),
+            fold_label(current.fold_total),
+            path.display()
         )));
     }
     Ok(())
+}
+
+/// 折分总数的人读写法。
+fn fold_label(total: Option<u32>) -> String {
+    total.map_or_else(|| "none".to_string(), |value| value.to_string())
 }
 
 // =========================================================
@@ -471,6 +561,43 @@ pub fn load(dir: &Path) -> RamariaResult<Option<SampleReport>> {
             "抽样记录规格非法: per_tier 必须大于 0（{}）",
             path.display()
         )));
+    }
+    match report.spec.fold_total {
+        Some(total) => {
+            if total < 2 {
+                return Err(RamariaError::validation(format!(
+                    "抽样记录规格非法: fold_total 必须大于等于 2，实际 {total}（{}）",
+                    path.display()
+                )));
+            }
+            for tier in &report.tiers {
+                if tier.folds.len() != tier.question_ids.len() {
+                    return Err(RamariaError::validation(format!(
+                        "抽样记录折号与题号数量不一致: 档位 {}（题号 {} / 折号 {}，{}）",
+                        tier.tier,
+                        tier.question_ids.len(),
+                        tier.folds.len(),
+                        path.display()
+                    )));
+                }
+                if let Some(fold) = tier.folds.iter().find(|fold| **fold >= total) {
+                    return Err(RamariaError::validation(format!(
+                        "抽样记录折号越界: 档位 {}（折号 {fold} / 折数 {total}，{}）",
+                        tier.tier,
+                        path.display()
+                    )));
+                }
+            }
+        }
+        None => {
+            if let Some(tier) = report.tiers.iter().find(|tier| !tier.folds.is_empty()) {
+                return Err(RamariaError::validation(format!(
+                    "抽样记录缺少 fold_total 但含折号: 档位 {}（{}，请删除该文件后重跑）",
+                    tier.tier,
+                    path.display()
+                )));
+            }
+        }
     }
     Ok(Some(report))
 }

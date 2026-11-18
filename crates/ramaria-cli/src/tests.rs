@@ -191,6 +191,35 @@ fn eval_subcommands_parse() {
         }) => assert_eq!(run_id, "run-1"),
         _ => panic!("应解析为 Eval::Score，实际解析为其他命令"),
     }
+
+    let cli = Cli::try_parse_from([
+        "ramaria",
+        "eval",
+        "compare",
+        "run-a",
+        "run-b",
+        "--output",
+        "out/compare",
+    ])
+    .expect("eval compare 应可解析");
+    match cli.command {
+        Commands::Eval(EvalArgs {
+            command:
+                Some(EvalCmd::Compare {
+                    left,
+                    right,
+                    output,
+                    ignore_budget,
+                }),
+            ..
+        }) => {
+            assert_eq!(left, "run-a");
+            assert_eq!(right, "run-b");
+            assert_eq!(output, Some(PathBuf::from("out/compare")));
+            assert!(!ignore_budget);
+        }
+        _ => panic!("应解析为 Eval::Compare，实际解析为其他命令"),
+    }
 }
 
 /// 无子命令时可解析后端来源与独立配置参数。

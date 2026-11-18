@@ -6,6 +6,7 @@
 //! - 配置覆盖逐项断言路径、通道、主动对话、记忆条数与 utt 开关
 //! - 快照写入后可原样解析，临时文件不残留
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -256,4 +257,93 @@ fn config_snapshot_roundtrips() {
     let actual = toml::Value::try_from(&parsed).expect("配置应可转为 TOML 值");
     assert_eq!(actual, expected, "快照应与写入配置逐键一致");
     cleanup(&dir);
+}
+
+// =========================================================
+// 配置覆盖
+// =========================================================
+
+/// 覆盖项在固定条件覆盖之后生效，可把配额与注入预算改回调参目标。
+#[test]
+fn config_overrides_apply_after_condition_defaults() {
+    let mut config = RamariaConfig::default();
+    apply_condition_overrides(&mut config, Path::new("work-dir"), &condition());
+    assert_eq!(config.retrieval.l1_retrieve_top_k, 20, "固定覆盖先设配额");
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "retrieval.memory_layer_budget_chars".to_string(),
+        toml::Value::Integer(1200),
+    );
+    overrides.insert(
+        "retrieval.l1_retrieve_top_k".to_string(),
+        toml::Value::Integer(0),
+    );
+    apply_config_overrides(&mut config, &overrides).expect("覆盖应成功");
+
+    assert_eq!(config.retrieval.memory_layer_budget_chars, 1200);
+    assert_eq!(
+        config.retrieval.l1_retrieve_top_k, 0,
+        "矩阵覆盖应改写固定值"
+    );
+}
+
+/// 空覆盖表不改变配置。
+#[test]
+fn config_overrides_empty_is_noop() {
+    let mut config = RamariaConfig::default();
+    apply_condition_overrides(&mut config, Path::new("work-dir"), &condition());
+    let before = config.retrieval.memory_layer_budget_chars;
+
+    apply_config_overrides(&mut config, &BTreeMap::new()).expect("空覆盖应成功");
+
+    assert_eq!(config.retrieval.memory_layer_budget_chars, before);
+}
+
+/// 未知路径、非表中间段与类型不匹配返回 Validation，配置保持原值。
+#[test]
+fn config_overrides_reject_unknown_path_and_type() {
+    let cases = [
+        (
+            "retrieval.nope",
+            toml::Value::Integer(1),
+            "配置覆盖路径不存在",
+        ),
+        (
+            "paths.data_dir.extra",
+            toml::Value::Integer(1),
+            "配置覆盖路径不是表",
+        ),
+        (
+            "retrieval.memory_layer_budget_chars",
+            toml::Value::String("1200".to_string()),
+            "配置覆盖无法应用",
+        ),
+    ];
+    for (path, value, expected) in cases {
+        let mut config = RamariaConfig::default();
+        apply_condition_overrides(&mut config, Path::new("work-dir"), &condition());
+        let before = config.retrieval.memory_layer_budget_chars;
+        let mut overrides = BTreeMap::new();
+        overrides.insert(path.to_string(), value);
+
+        let error = apply_config_overrides(&mut config, &overrides).expect_err("非法覆盖应报错");
+
+        assert!(
+            matches!(&error, RamariaError::Validation { .. }),
+            "应为 Validation，实际 {error:?}"
+        );
+        assert!(
+            error.to_string().contains(expected),
+            "文案应含 {expected}，实际 {error}"
+        );
+        assert!(
+            error.to_string().contains(path),
+            "文案应含覆盖路径，实际 {error}"
+        );
+        assert_eq!(
+            config.retrieval.memory_layer_budget_chars, before,
+            "失败不应改动配置"
+        );
+    }
 }

@@ -82,15 +82,19 @@ pub(crate) async fn preview(
                 },
                 proactive: None,
                 material: MaterialLoadMask::default(),
+                memory_units: &[],
             };
             let system_prompt = build_system_prompt(storage, &inputs).await;
             (PromptPreviewTier::Static, system_prompt, None)
         }
         Some(message) => {
             // 全量预览：与生成前置步骤 6~12 同源（召回 → 脉络 → 行为 → 知识 → 示例 → 装配）
-            let (memory_context, rag_covered_labels, utt_context, _) =
+            let (memory_context, rag_covered_labels, utt_context, _, recall_units) =
                 step_recall(engine, storage, &config, uid, message, None).await?;
             let narrative = step_load_narrative(engine, storage, &config, uid, message, None).await;
+            // 脉络层候选：召回单元 + 近期脉络单元（统一选择）
+            let mut memory_units = recall_units;
+            memory_units.extend(narrative.recent_units.iter().cloned());
             // 预览无会话历史：以「给定输入」充当路由查询输入，会话位仅作消息元数据
             let route_messages = vec![ChatMessage {
                 role: MessageRole::User,
@@ -134,9 +138,18 @@ pub(crate) async fn preview(
                 },
                 proactive: None,
                 material: MaterialLoadMask::default(),
+                memory_units: &memory_units,
             };
-            let (system_prompt, memory_context) =
-                step_build_prompt(storage, &config, &inputs, memory_context.clone()).await;
+            // 预览无后端请求上下文，不施加窗口份额约束（沿用配置值）
+            let (system_prompt, memory_context) = step_build_prompt(
+                storage,
+                &config,
+                &inputs,
+                None,
+                memory_context.as_deref(),
+                None,
+            )
+            .await;
             (PromptPreviewTier::Full, system_prompt, memory_context)
         }
     };

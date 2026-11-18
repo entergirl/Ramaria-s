@@ -69,7 +69,8 @@ pub use graph_retriever::{
 
 // Retriever 三通道组合检索
 pub use retriever::{
-    L1DocView, L2DocView, Retriever, RetrieverConfig, SearchRequest, SearchResult,
+    CandidateStats, L1DocView, L2DocView, Retriever, RetrieverConfig, SearchRequest, SearchResult,
+    resolve_recall_quotas,
 };
 
 // RAG Persona-Aware 检索增强生成
@@ -261,11 +262,12 @@ pub use rebuild::{IndexRebuilder, RebuildConfig, RebuildStats, events_to_views, 
 // Prompt System Prompt 构建
 pub use prompt::{
     builder::{
-        CoordinatedPrompt, PromptConfig, PromptContext, PromptPart, PromptPartKind,
-        assemble_prompt, assemble_prompt_coordinated, build_cross_session_narrative,
-        join_prompt_parts, render_prompt_parts,
+        BuiltPrompt, CoordinatedPrompt, PromptConfig, PromptContext, PromptPart, PromptPartKind,
+        assemble_prompt, assemble_prompt_coordinated, assemble_prompt_with_memory,
+        build_cross_session_narrative, join_prompt_parts, render_prompt_parts,
     },
     example_selector::{ExampleSelector, ExampleSelectorConfig, extract_keywords},
+    memory_select::{MemorySelection, MemoryUnit, MemoryUnitKind, select_memory_units},
 };
 
 // Token Budget 管理

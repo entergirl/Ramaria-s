@@ -40,6 +40,7 @@ pub(crate) type Pool = BTreeMap<ConditionKey, Series>;
 /// 字段约定:
 /// - `condition_id`: 条件标识（用于比较行左右两列）；
 /// - `ratios`: 题号 → 有效 rubric 得分率。
+#[derive(Debug)]
 pub(crate) struct Series {
     pub condition_id: String,
     pub ratios: RatioMap,

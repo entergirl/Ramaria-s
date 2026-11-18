@@ -5,7 +5,8 @@
 //! - 支持按 persona_uid 过滤（各通道独立过滤）
 //! - 纯编排逻辑，各通道的索引维护由各自模块负责
 //! - 不直接访问数据库——通过注入的回调函数获取文档
-//! - 根文件仅保留类型再导出与结构/构造逻辑，主体逻辑拆分至 index/search/utt/helpers 子模块
+//! - 根文件仅保留类型再导出与结构/构造逻辑，主体逻辑拆分至 index/search/utt/helpers 子模块；
+//!   候选规模统计（stats）与条数配额解析（quota）为独立纯函数模块
 //!
 //! 检索流程:
 //! 1. BM25 通道: 对 L1/L2 文本字段执行 BM25 评分
@@ -26,12 +27,16 @@ use crate::decay::DecayConfig;
 
 mod helpers;
 mod index;
+mod quota;
 mod search;
+mod stats;
 mod types;
 mod utt;
 
+pub use quota::resolve_recall_quotas;
 pub use types::{
-    L1DocView, L2DocView, RetrieverConfig, SearchRequest, SearchResult, UttDocView, UttHit,
+    CandidateStats, L1DocView, L2DocView, RetrieverConfig, SearchRequest, SearchResult, UttDocView,
+    UttHit,
 };
 
 #[cfg(test)]

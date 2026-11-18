@@ -38,7 +38,7 @@ pub struct PromptPart {
     pub content: String,
 }
 
-/// 按四层模板顺序渲染全部 Prompt 部件。
+/// 按四层模板顺序渲染全部 Prompt 部件，并回传记忆层的 `memory_context` 通道。
 ///
 /// 段落顺序（与 `assemble_prompt` 输出一致）:
 /// 角色层(Fixed，含底线) → 行为层(Inject Behavior) →
@@ -48,7 +48,24 @@ pub struct PromptPart {
 /// 说明:
 /// - 空块（行为未命中/知识无事实/表达无内容）仍产生 `content=""` 的部件，
 ///   join 时自动跳过；`assemble_prompt` 与其输出等价（行为等价重构）。
-pub fn render_prompt_parts(context: &PromptContext, config: &PromptConfig) -> Vec<PromptPart> {
+/// - 第二项为脉络层选择路径产出的召回文本（`None` = 无结构化候选或未选中）。
+pub(crate) fn render_prompt_parts_with_memory(
+    context: &PromptContext,
+    config: &PromptConfig,
+) -> (Vec<PromptPart>, Option<String>) {
+    let (memory, memory_context) = build_memory_layer(context, config);
+    (
+        prompt_parts_with_memory(context, config, memory),
+        memory_context,
+    )
+}
+
+/// 按固定部件序列组装 Prompt（记忆段内容由调用方给定）。
+fn prompt_parts_with_memory(
+    context: &PromptContext,
+    config: &PromptConfig,
+    memory: String,
+) -> Vec<PromptPart> {
     vec![
         PromptPart {
             kind: PromptPartKind::Fixed,
@@ -68,13 +85,27 @@ pub fn render_prompt_parts(context: &PromptContext, config: &PromptConfig) -> Ve
         },
         PromptPart {
             kind: PromptPartKind::Injection(InjectionSlot::Memory),
-            content: build_memory(context, config),
+            content: memory,
         },
         PromptPart {
             kind: PromptPartKind::Fixed,
             content: build_context_block(context),
         },
     ]
+}
+
+/// 按四层模板顺序渲染全部 Prompt 部件。
+///
+/// 段落顺序（与 `assemble_prompt` 输出一致）:
+/// 角色层(Fixed，含底线) → 行为层(Inject Behavior) →
+/// 表达层(Inject Style) → 知识层(Inject Knowledge) → 脉络层(Inject Memory)
+/// → 当前时间(Fixed)。
+///
+/// 说明:
+/// - 空块（行为未命中/知识无事实/表达无内容）仍产生 `content=""` 的部件，
+///   join 时自动跳过；`assemble_prompt` 与其输出等价（行为等价重构）。
+pub fn render_prompt_parts(context: &PromptContext, config: &PromptConfig) -> Vec<PromptPart> {
+    prompt_parts_with_memory(context, config, build_memory(context, config))
 }
 
 /// 将 Prompt 部件序列拼接为完整 System Prompt（空块跳过，块间空行分隔）。
@@ -120,6 +151,40 @@ pub fn measure_prompt_volume(text: &str) -> PromptVolume {
     }
 }
 
+/// 普通装配结果：完整 System Prompt + 记忆层选择的召回文本。
+///
+/// 字段约定:
+/// - `system_prompt`: 四层模板拼接结果（空块跳过）；
+/// - `memory_context`: 脉络层选择路径产出的 `[相关记忆]` 文本
+///   （`None` = 无结构化候选 / 未选中 / 走既有路径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltPrompt {
+    /// 完整 System Prompt
+    pub system_prompt: String,
+    /// `ChatRequest.memory_context`（选择路径产出的召回文本）
+    pub memory_context: Option<String>,
+}
+
+/// 装配完整的四层 System Prompt 与记忆层召回文本。
+///
+/// 参数:
+/// - `context`: 装配上下文（persona/facts/traits/examples/记忆候选等）。
+/// - `config`: 装配配置（控制哪些块启用及数量上限）。
+///
+/// 返回:
+/// - 系统提示与 `memory_context` 两路结果。
+///
+/// 说明:
+/// - 记忆层候选为空时走既有路径，`memory_context` 为 `None`（召回摘要仍渲染在
+///   系统提示的 `## 相关历史记忆` 子段）。
+pub fn assemble_prompt_with_memory(context: &PromptContext, config: &PromptConfig) -> BuiltPrompt {
+    let (parts, memory_context) = render_prompt_parts_with_memory(context, config);
+    BuiltPrompt {
+        system_prompt: join_prompt_parts(&parts),
+        memory_context,
+    }
+}
+
 /// 装配完整的四层 System Prompt。
 ///
 /// v2.0: 从 5-Block 格式重构为 CRISPE 七段式。
@@ -144,7 +209,7 @@ pub fn measure_prompt_volume(text: &str) -> PromptVolume {
 /// - 行为层未命中/关闭（`behavior_decision=None`）→ 不产生段落；
 ///   知识层无事实 → 不产生段落。
 pub fn assemble_prompt(context: &PromptContext, config: &PromptConfig) -> String {
-    join_prompt_parts(&render_prompt_parts(context, config))
+    assemble_prompt_with_memory(context, config).system_prompt
 }
 
 /// 协调装配结果：裁剪后的 system_prompt + RAG 记忆上下文 + 统计。
@@ -160,7 +225,9 @@ pub struct CoordinatedPrompt {
     pub memory_context: Option<String>,
     /// 被整块丢弃的注入通道（低优先先被裁；RAG 整体丢弃时含 `Rag`）
     pub dropped: Vec<InjectionSlot>,
-    /// 最终注入总 token（保留注入块 + RAG，≤ 协调预算）
+    /// 池内保留 token（不含固定行为块；≤ 协调预算）
+    pub pool_tokens: usize,
+    /// 最终注入总 token（固定行为块 + 池内保留 + RAG）
     pub injected_tokens: usize,
     /// 是否触发过兜底句子截断（最高优先内容单块本身超总池）
     pub fallback_truncated: bool,
@@ -172,20 +239,22 @@ pub struct CoordinatedPrompt {
 /// - `budget` 为协调预算配置（core `[injection_budget]`）；`enabled=false` 时
 ///   本函数退化为普通装配（`system_prompt` 与 `assemble_prompt` 等价，
 ///   `memory_context` 原样保留——防御，正常调用方不进入）。
-/// - 固定骨架（角色层含底线/当前时间）不参与裁剪，始终完整保留。
+/// - 固定骨架（角色层含底线/当前时间）与行为层固定块不参与池裁剪，始终完整保留。
 ///
 /// 参数:
 /// - `context`: 装配上下文。
 /// - `config`: 装配配置（各层通道内渲染预算仍生效）。
 /// - `budget`: 注入协调预算配置。
-/// - `rag`: RAG 摘要文本（`None` = 无 RAG 注入）。
+/// - `preset_memory_context`: 调用方预置的记忆上下文（评测 full-context 对照；
+///   `Some` 时以其为准，覆盖脉络层选择产出的召回文本）。
 pub fn assemble_prompt_coordinated(
     context: &PromptContext,
     config: &PromptConfig,
     budget: &ramaria_core::config::InjectionBudgetConfig,
-    rag: Option<&str>,
+    preset_memory_context: Option<&str>,
 ) -> CoordinatedPrompt {
-    let parts = render_prompt_parts(context, config);
+    let (parts, selected_memory) = render_prompt_parts_with_memory(context, config);
+    let rag = preset_memory_context.or(selected_memory.as_deref());
     let layers: Vec<(InjectionSlot, String)> = parts
         .iter()
         .filter_map(|p| match p.kind {
@@ -210,6 +279,7 @@ pub fn assemble_prompt_coordinated(
         system_prompt,
         memory_context: alloc.memory_context,
         dropped: alloc.dropped,
+        pool_tokens: alloc.pool_tokens,
         injected_tokens: alloc.injected_tokens,
         fallback_truncated: alloc.fallback_truncated,
     }

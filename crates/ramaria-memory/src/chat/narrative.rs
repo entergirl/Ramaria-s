@@ -12,6 +12,7 @@ use ramaria_core::types::MemoryL1;
 
 use crate::bm25::DocId;
 use crate::decay::DecayConfig;
+use crate::prompt::memory_select::{MemoryUnit, MemoryUnitKind};
 use crate::recall::RetrieverSource;
 use crate::retriever::SearchResult;
 
@@ -28,12 +29,16 @@ use crate::retriever::SearchResult;
 /// 字段约定:
 /// - `recent_summaries`: 近期 L1 摘要列表（预格式化文本行，按加载顺序排列）。
 /// - `last_active_at`: 最后活跃时间字符串（`YYYY-MM-DD HH:MM`；无摘要时为 None）。
+/// - `recent_units`: 与 `recent_summaries` 同序的结构化候选（脉络类单元，
+///   分数取检索融合分或最近排名代理分），供脉络层统一选择消费。
 #[derive(Debug, Clone, Default)]
 pub struct NarrativeMaterial {
     /// 近期 L1 摘要列表（预格式化文本行）。
     pub recent_summaries: Vec<String>,
     /// 最后活跃时间字符串（YYYY-MM-DD HH:MM 格式）。
     pub last_active_at: Option<String>,
+    /// 结构化脉络候选（与 `recent_summaries` 同序）。
+    pub recent_units: Vec<MemoryUnit>,
 }
 
 /// 加载脉络素材（在线管线脉络段的单份实现，桌面与服务入口同源复用）。
@@ -74,7 +79,8 @@ pub async fn load_narrative_material<R: RetrieverSource + ?Sized>(
 ) -> NarrativeMaterial {
     // 脉络注入条数下限：至少 1 条（0 会导致检索与回退路径均为空素材）
     let narrative_top_k = retrieval.narrative_top_k.max(1);
-    let recent_l1 = if !narrative_enabled {
+    // 摘要行与原始分成对保留：排名分只用于选择排序，不参与展示文本
+    let scored_l1: Vec<(MemoryL1, f64)> = if !narrative_enabled {
         tracing::debug!(
             persona_uid = persona_uid,
             "脉络注入闸门关闭（探针消融），跳过近期 L1 摘要加载"
@@ -92,44 +98,37 @@ pub async fn load_narrative_material<R: RetrieverSource + ?Sized>(
         );
         if !narrative_results.is_empty() {
             // 加权命中 → 转回 MemoryL1（脉络行格式与"最近 N 条"路径一致，
-            // 缺 time_period/atmosphere 时显示纯摘要——加权优先保证话题相关性，展示次要）
+            // 缺 time_period/atmosphere 时显示纯摘要——加权优先保证话题相关性，展示次要）；
+            // 原始分取检索融合分（结果已按融合分降序）
             narrative_results
                 .iter()
-                .filter_map(search_result_to_memory_l1)
-                .collect::<Vec<MemoryL1>>()
+                .filter_map(|sr| search_result_to_memory_l1(sr).map(|l1| (l1, sr.rrf_score)))
+                .collect()
         } else {
             // 检索无结果（无 L1 或 query 无相关性命中）→ 回退最近 N 条
-            storage
-                .list_recent_l1_by_persona(persona_uid, narrative_top_k)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        persona_uid = persona_uid,
-                        error = %e,
-                        "加载近期 L1 摘要失败，跨 session 上下文降级为空"
-                    );
-                    Vec::new()
-                })
+            rank_recent(load_recent_l1(storage, persona_uid, narrative_top_k).await)
         }
     } else {
-        storage
-            .list_recent_l1_by_persona(persona_uid, narrative_top_k)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    persona_uid = persona_uid,
-                    error = %e,
-                    "加载近期 L1 摘要失败，跨 session 上下文降级为空"
-                );
-                Vec::new()
-            })
+        rank_recent(load_recent_l1(storage, persona_uid, narrative_top_k).await)
     };
 
-    // 格式化近期摘要为可读文本行
-    let recent_summaries: Vec<String> = recent_l1.iter().map(format_l1_as_context_line).collect();
+    // 格式化近期摘要为可读文本行；结构化候选与摘要行逐条对应
+    let mut recent_summaries: Vec<String> = Vec::with_capacity(scored_l1.len());
+    let mut recent_units: Vec<MemoryUnit> = Vec::with_capacity(scored_l1.len());
+    for (l1, score) in &scored_l1 {
+        let text = format_l1_as_context_line(l1);
+        recent_units.push(MemoryUnit {
+            kind: MemoryUnitKind::RecentNarrative,
+            id: format!("L1:{}", l1.id),
+            text: text.clone(),
+            score: *score,
+            created_at: l1.occurred_at_or_created(),
+        });
+        recent_summaries.push(text);
+    }
 
     // 从最近一条 L1 的发生时间提取最后活跃时间
-    let last_active_at: Option<String> = recent_l1.first().map(|l1| {
+    let last_active_at: Option<String> = scored_l1.first().map(|(l1, _)| {
         let secs = l1.occurred_at_or_created() / 1000;
         match chrono::DateTime::from_timestamp(secs, 0) {
             Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
@@ -139,7 +138,7 @@ pub async fn load_narrative_material<R: RetrieverSource + ?Sized>(
 
     tracing::debug!(
         persona_uid = persona_uid,
-        l1_count = recent_l1.len(),
+        l1_count = recent_summaries.len(),
         has_last_active = last_active_at.is_some(),
         "近期 L1 摘要已加载"
     );
@@ -147,7 +146,36 @@ pub async fn load_narrative_material<R: RetrieverSource + ?Sized>(
     NarrativeMaterial {
         recent_summaries,
         last_active_at,
+        recent_units,
     }
+}
+
+/// 读取最近 N 条 L1（失败只 warn 并降级为空，不阻塞对话）。
+async fn load_recent_l1(
+    storage: &dyn StorageBackend,
+    persona_uid: &str,
+    limit: u32,
+) -> Vec<MemoryL1> {
+    storage
+        .list_recent_l1_by_persona(persona_uid, limit)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                persona_uid = persona_uid,
+                error = %e,
+                "加载近期 L1 摘要失败，跨 session 上下文降级为空"
+            );
+            Vec::new()
+        })
+}
+
+/// 无检索分时按「最近优先」排名赋分（`1/(rank+1)`），仅作选择排序的 recency 代理。
+fn rank_recent(l1_list: Vec<MemoryL1>) -> Vec<(MemoryL1, f64)> {
+    l1_list
+        .into_iter()
+        .enumerate()
+        .map(|(index, l1)| (l1, 1.0 / (index as f64 + 1.0)))
+        .collect()
 }
 
 /// 将脉络加权检索的 `SearchResult` 转换为 `MemoryL1`（供脉络行格式化）。

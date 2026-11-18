@@ -21,14 +21,18 @@ pub use artifact::{
     ReportCondition, ReportRubric, ReportRun, ReportSource, RunRole,
 };
 
+// 逐题配对比较复用的装载、条件池与统计原语（只在本 crate 内可见）。
+pub(crate) use compare::{ConditionKey, Pool, Series, build_pool};
+pub(crate) use format::{fixed, p_value};
+pub(crate) use load::{LoadedRun, load_run};
+pub(crate) use stats::{RatioMap, paired};
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ramaria_core::error::{RamariaError, RamariaResult};
 
 use crate::score::{ConditionUsage, JudgeStatus};
-
-use load::LoadedRun;
 
 #[cfg(test)]
 mod tests;

@@ -18,7 +18,7 @@ use crate::bm25::DocId;
 use crate::decay::{DecayConfig, calc_retention};
 use crate::keyword::CompositeIndex;
 use crate::keyword::service::{KeywordPoolSnapshot, query_text_labels};
-use crate::rag::{RagConfig, filter_by_persona, format_context_text};
+use crate::rag::{RagConfig, apply_layer_quotas, filter_by_persona, format_context_text};
 use crate::retriever::{SearchRequest, SearchResult, UttHit};
 use crate::token_budget::estimate_tokens;
 use crate::trace::{
@@ -61,7 +61,8 @@ pub async fn assemble_recall<R: RetrieverSource + ?Sized, K: KeywordMirrorSource
 /// 4. 多通道检索（读锁内同步）：BM25 + 向量 + 图谱 + 关键词镜像，RRF 融合；
 /// 5. 记忆子层过滤：按 `memory_layers` 剔除未请求的 L1 / L2 文档（图谱实体跟随 `l2`；两层全开 = 无操作）；
 /// 6. 时间衰减（含访问加成）→ 按 `options.touch` 决定是否 touch_l1 刷新访问时间 → 按衰减后分数重排；
-/// 7. Persona-Aware 过滤（阈值取显式载体 `persona_kind`）→ 段落渲染（`[相关记忆]`）→ 覆盖集合记录；
+/// 7. Persona-Aware 过滤（阈值取显式载体 `persona_kind`）→ 分层条数配额
+///    （L1 / L2 各自上限，图谱放行）→ 段落渲染（`[相关记忆]`）→ 覆盖集合记录；
 /// 8. utt 原文检索与预算渲染（白名单内且闸门开启）。
 ///
 /// 参数:
@@ -157,12 +158,26 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
         t.query_vector_dim = query_vec.as_ref().map(Vec::len);
     }
 
+    // ---- 2.2 条数配额（服务层按预算估算；直接调用时 0 回退历史值） ----
+    // 融合取两层配额之和，避免只取 L1 配额把 L2 候选挤掉；
+    // 只开单层时取该层配额，保证候选量与最终注入量匹配。
+    let l1_k = nonzero_top_k(input.retrieval.l1_retrieve_top_k as usize, 4);
+    let l2_k = nonzero_top_k(input.retrieval.l2_retrieve_top_k as usize, 2);
+    let search_top_k = match (input.memory_layers.l1, input.memory_layers.l2) {
+        (true, true) => l1_k + l2_k,
+        (true, false) => l1_k,
+        (false, true) => l2_k,
+        (false, false) => 0,
+    }
+    .max(1);
+    let utt_top_k = nonzero_top_k(input.utt.retrieve_top_k as usize, 3);
+
     // ---- 3. 关键词镜像通道预取（混合检索第四通道） ----
     // 镜像查询异步（语义层需 embedding），必须在检索器读锁之前完成；
     // 预取后仅把 (label, score) 纯数据交给同步 search（无句柄泄漏）。
     let mut keyword_hits: Option<Vec<(String, f64)>> = None;
     if input.gates.memory_rag && input.retrieval.enable_keyword_channel {
-        let kw_top_k = input.retrieval.l1_retrieve_top_k as usize;
+        let kw_top_k = search_top_k;
         let snapshot: Option<(Arc<CompositeIndex>, KeywordPoolSnapshot)> =
             input.keyword_mirror.with_keyword_mirror(|mirror| {
                 mirror
@@ -197,8 +212,6 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
     // ---- 4. 多通道检索 + utt 检索（读锁内同步，无 await） ----
     let query_owned = input.query.to_string();
     let persona_owned = input.persona_uid.map(str::to_string);
-    let search_top_k = input.retrieval.l1_retrieve_top_k as usize;
-    let utt_top_k = input.utt.retrieve_top_k as usize;
     let rag_active = input.gates.memory_rag;
     let keyword_for_search = keyword_hits.clone();
     let query_vec_snapshot = query_vec.clone();
@@ -409,16 +422,15 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
         };
         output.fused_count = results.len();
 
-        // ---- 5.3 Persona-Aware 过滤 + 段落渲染 ----
+        // ---- 5.3 Persona-Aware 过滤 + 分层配额 + 段落渲染 ----
         // 阈值按显式载体 `persona_kind` 选取；未知类型（None）保守按最严（char 阈值）。
         let persona_kind = input.persona_kind.unwrap_or(PersonaKind::Char);
-        let filtered = filter_by_persona(&results, persona_kind, &rag_config);
-        output.filtered_count = filtered.len();
+        let persona_filtered = filter_by_persona(&results, persona_kind, &rag_config);
 
-        // 轨迹：人格阈值过滤与条数预算（候选集 = 过滤后、渲染前）
+        // 轨迹：人格阈值过滤（候选集 = 过滤后、分层配额前）
         if let Some(t) = trace.as_deref_mut() {
             for r in &results {
-                if !filtered.iter().any(|kept| kept.doc_id == r.doc_id) {
+                if !persona_filtered.iter().any(|kept| kept.doc_id == r.doc_id) {
                     t.dropped.push(DroppedTrace {
                         id: r.doc_id.to_string(),
                         reason: DropReason::PersonaShare,
@@ -426,7 +438,24 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
                     });
                 }
             }
+        }
 
+        // 分层配额：L1 / L2 各自上限，图谱与未知层放行（最终由总 cap 约束）；
+        // 保持衰减后分数顺序，超配额条目记 `LayerQuota`。
+        let (filtered, quota_dropped) = apply_layer_quotas(persona_filtered, l1_k, l2_k);
+        output.filtered_count = filtered.len();
+        if let Some(t) = trace.as_deref_mut() {
+            for (id, score) in quota_dropped {
+                t.dropped.push(DroppedTrace {
+                    id,
+                    reason: DropReason::LayerQuota,
+                    score,
+                });
+            }
+        }
+
+        // 轨迹：条数预算（候选集 = 分层配额后的最终候选）
+        if let Some(t) = trace.as_deref_mut() {
             let candidates = filtered.len();
             let max_memories = rag_config.max_memories;
             t.budget = BudgetTrace {
@@ -554,6 +583,11 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
 // =========================================================
 // 辅助
 // =========================================================
+
+/// 条数配额取值：配置为 0（未经服务层估算）时回退历史值。
+fn nonzero_top_k(value: usize, fallback: usize) -> usize {
+    if value > 0 { value } else { fallback }
+}
 
 /// 返回当前 Unix 毫秒时间（与内核 `now_ms` 同源，便于调用方构造输入）。
 pub fn current_now_ms() -> i64 {

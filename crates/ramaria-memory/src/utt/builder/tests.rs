@@ -1042,3 +1042,89 @@ async fn rebuild_all_aggregates_truncated_chunks() {
     assert_eq!(total.chunks_created, 2);
     assert_eq!(total.chunks_truncated, 2, "两个会话各截断一块");
 }
+
+// =========================================================
+// L1 区间原文片段渲染
+// =========================================================
+
+/// 构造区间消息（角色 / 内容 / 时间 / 发言人可控）。
+fn excerpt_message(
+    role: MessageRole,
+    content: &str,
+    created_at: i64,
+    persona_uid: Option<&str>,
+) -> Message {
+    let mut message = Message::new(
+        Uuid::new_v4(),
+        role,
+        content.to_string(),
+        MessageSource::Local,
+    );
+    message.created_at = created_at;
+    message.persona_uid = persona_uid.map(str::to_string);
+    message
+}
+
+/// 两行均在预算内：行格式与 utt 块一致，按传入顺序输出。
+#[test]
+fn excerpt_renders_lines_in_order() {
+    let messages = vec![
+        excerpt_message(
+            MessageRole::Assistant,
+            "第一句",
+            1_700_000_000_000,
+            Some("char-0001"),
+        ),
+        excerpt_message(MessageRole::User, "第二句", 1_700_000_060_000, None),
+    ];
+
+    let text = render_message_excerpt(&messages, "char-0001", "小明", 200);
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "两行均放得下");
+    assert!(
+        lines[0].contains("] 小明: 第一句"),
+        "目标发言用注册名: {text}"
+    );
+    assert!(
+        lines[1].contains("] 用户: 第二句"),
+        "用户消息用「用户」: {text}"
+    );
+}
+
+/// 单行超过总预算：截断并加省略号，总长不超过上限。
+#[test]
+fn excerpt_truncates_single_overlong_line() {
+    let long = "长".repeat(500);
+    let messages = vec![excerpt_message(
+        MessageRole::User,
+        &long,
+        1_700_000_000_000,
+        None,
+    )];
+
+    let text = render_message_excerpt(&messages, "char-0001", "小明", 60);
+
+    assert!(
+        text.chars().count() <= 60,
+        "总长不超过上限: {}",
+        text.chars().count()
+    );
+    assert!(text.ends_with('…'), "截断追加省略号: {text}");
+}
+
+/// 上限为 0 或消息为空 → 空串。
+#[test]
+fn excerpt_empty_cases() {
+    let messages = vec![excerpt_message(
+        MessageRole::User,
+        "内容",
+        1_700_000_000_000,
+        None,
+    )];
+    assert_eq!(
+        render_message_excerpt(&messages, "char-0001", "小明", 0),
+        ""
+    );
+    assert_eq!(render_message_excerpt(&[], "char-0001", "小明", 200), "");
+}

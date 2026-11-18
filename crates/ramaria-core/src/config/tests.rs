@@ -39,7 +39,7 @@ fn default_config_is_valid() {
         (cfg.retrieval.keyword_weight - 1.0).abs() < f64::EPSILON,
         "关键词镜像通道权重默认 1.0"
     );
-    assert_eq!(cfg.retrieval.rag_max_memories, 5);
+    assert_eq!(cfg.retrieval.rag_max_memories, 0, "0 = 跟随分层配额估算");
     assert_eq!(cfg.retrieval.rag_max_summary_chars, 120);
     assert!((cfg.retrieval.rag_share_threshold_user - 0.3).abs() < f64::EPSILON);
     assert!((cfg.retrieval.rag_share_threshold_char - 0.5).abs() < f64::EPSILON);
@@ -105,8 +105,11 @@ fn default_config_is_valid() {
     assert_eq!(cfg.knowledge.retrieve_top_k, 0);
     assert!((cfg.knowledge.retrieve_threshold - 0.0).abs() < f64::EPSILON);
     // utt 路 / 摘要路各自生效值（阶段一与既有行为等价）
-    assert_eq!(cfg.utt.retrieve_top_k, 3);
-    assert_eq!(cfg.retrieval.l1_retrieve_top_k, 4);
+    assert_eq!(cfg.utt.retrieve_top_k, 0, "0 = 按预算与块均长估算");
+    assert_eq!(
+        cfg.retrieval.l1_retrieve_top_k, 0,
+        "0 = 按预算与单元均长估算"
+    );
 
     // 画像升级：四开关默认开启
     assert!(cfg.inference.upgrade.cross_version_threshold_085);
@@ -222,8 +225,8 @@ detector_enabled = true
 injection_budget_chars = 800
 "#;
     let cfg: RamariaConfig = toml::from_str(old_toml).expect("旧版配置布局应可解析");
-    assert_eq!(cfg.utt.retrieve_top_k, 3);
-    assert_eq!(cfg.retrieval.l1_retrieve_top_k, 4);
+    assert_eq!(cfg.utt.retrieve_top_k, 3, "显式值原样保留");
+    assert_eq!(cfg.retrieval.l1_retrieve_top_k, 4, "显式值原样保留");
     // 新键未配置 → 回退默认（0 / 0.0 = 行为等价占位）
     assert_eq!(cfg.knowledge.retrieve_top_k, 0);
     assert!((cfg.knowledge.retrieve_threshold - 0.0).abs() < f64::EPSILON);
@@ -234,7 +237,7 @@ injection_budget_chars = 800
     assert!(cfg.retrieval.enable_vector);
     assert!(cfg.retrieval.enable_keyword_channel);
     assert!((cfg.retrieval.keyword_weight - 1.0).abs() < f64::EPSILON);
-    assert_eq!(cfg.retrieval.rag_max_memories, 5);
+    assert_eq!(cfg.retrieval.rag_max_memories, 0, "0 = 跟随分层配额估算");
     assert_eq!(cfg.retrieval.rag_max_summary_chars, 120);
     assert!((cfg.retrieval.rag_share_threshold_user - 0.3).abs() < f64::EPSILON);
     assert!(cfg.retrieval.rag_include_graph_entities);
@@ -502,9 +505,10 @@ fn utt_config_defaults() {
     // 切分参数（10/80）
     assert_eq!(cfg.utt.theta_gap_minutes, 10);
     assert_eq!(cfg.utt.max_msgs_per_block, 80);
-    // 检索与预算
-    assert_eq!(cfg.utt.retrieve_top_k, 3);
+    // 检索与预算（条数 0 = 自动估算）
+    assert_eq!(cfg.utt.retrieve_top_k, 0);
     assert_eq!(cfg.utt.max_block_chars, 1500);
+    assert_eq!(cfg.utt.excerpt_max_chars, 400, "L1 区间片段默认上限");
     // 默认白名单 = 角色类 persona（char/anim/oc/hist）
     let expected = [
         PersonaKind::Char,
@@ -516,6 +520,19 @@ fn utt_config_defaults() {
     // 助手/系统类不在默认白名单中（助手类不注入原文）
     assert!(!cfg.utt.persona_kind_whitelist.contains(&PersonaKind::Rama));
     assert!(!cfg.utt.persona_kind_whitelist.contains(&PersonaKind::User));
+}
+
+/// `[utt]` 部分覆盖：只写 `excerpt_max_chars` 时其余键回退默认。
+#[test]
+fn utt_excerpt_max_chars_partial_override() {
+    let toml_text = r#"
+[utt]
+excerpt_max_chars = 250
+"#;
+    let cfg: RamariaConfig = toml::from_str(toml_text).expect("部分覆盖应可解析");
+    assert_eq!(cfg.utt.excerpt_max_chars, 250, "显式值原样保留");
+    assert_eq!(cfg.utt.max_block_chars, 1500, "未写键回退默认");
+    assert!(cfg.utt.enabled);
 }
 
 #[test]
@@ -561,6 +578,7 @@ fn v14_config_groups_toml_roundtrip() {
     assert_eq!(back.utt.max_msgs_per_block, cfg.utt.max_msgs_per_block);
     assert_eq!(back.utt.retrieve_top_k, cfg.utt.retrieve_top_k);
     assert_eq!(back.utt.max_block_chars, cfg.utt.max_block_chars);
+    assert_eq!(back.utt.excerpt_max_chars, cfg.utt.excerpt_max_chars);
     assert_eq!(
         back.utt.persona_kind_whitelist,
         cfg.utt.persona_kind_whitelist
@@ -717,13 +735,10 @@ persona_kind_whitelist = ["char", "anim", "oc", "hist"]
 // =========================================================
 
 #[test]
-fn injection_budget_defaults_disabled() {
+fn injection_budget_defaults_enabled() {
     let cfg = RamariaConfig::default();
-    assert!(
-        !cfg.injection_budget.enabled,
-        "协调预算默认关闭（v1.7 等价）"
-    );
-    assert_eq!(cfg.injection_budget.max_injection_tokens, 1000);
+    assert!(cfg.injection_budget.enabled, "统一注入池默认启用");
+    assert_eq!(cfg.injection_budget.max_injection_tokens, 2400);
     assert_eq!(
         cfg.injection_budget.max_rag_tokens, 0,
         "0 = 无独立 RAG 上限"
@@ -741,27 +756,41 @@ fn injection_budget_defaults_disabled() {
     );
 }
 
+/// 池上限取配置值与上下文窗口四成的较小值。
+#[test]
+fn injection_budget_effective_cap_follows_window_share() {
+    let cfg = InjectionBudgetConfig::default();
+    // 4k 窗口：4096 × 2 / 5 = 1638 < 2400 → 取窗口份额
+    assert_eq!(cfg.effective_max_injection_tokens(4096), 1638);
+    // 128k 窗口：四成远大于配置值 → 取配置值
+    assert_eq!(cfg.effective_max_injection_tokens(131_072), 2400);
+    // 极小 / 未声明窗口：退化为窗口份额（0）
+    assert_eq!(cfg.effective_max_injection_tokens(0), 0);
+    assert_eq!(cfg.effective_max_injection_tokens(2), 0);
+    assert_eq!(cfg.effective_max_injection_tokens(5), 2);
+}
+
 #[test]
 fn injection_budget_toml_roundtrip_and_partial() {
-    // 旧/缺省配置文件（无 [injection_budget]）解析后回退默认（机制关闭）
+    // 旧/缺省配置文件（无 [injection_budget]）解析后回退默认（池启用）
     let legacy = r#"
 version = "1.7.0"
 schema_version = 1
 "#;
     let cfg: RamariaConfig = toml::from_str(legacy).expect("旧配置应可解析");
-    assert!(!cfg.injection_budget.enabled);
-    assert_eq!(cfg.injection_budget.max_injection_tokens, 1000);
+    assert!(cfg.injection_budget.enabled);
+    assert_eq!(cfg.injection_budget.max_injection_tokens, 2400);
 
-    // 显式开启（自定义上限与顺序）可经 TOML 无损恢复
+    // 显式关闭（自定义上限与顺序）可经 TOML 无损恢复
     let toml_text = r#"
 [injection_budget]
-enabled = true
+enabled = false
 max_injection_tokens = 800
 max_rag_tokens = 300
 order = ["behavior", "knowledge", "rag", "style", "memory"]
 "#;
     let cfg2: RamariaConfig = toml::from_str(toml_text).expect("协调预算 TOML 应可解析");
-    assert!(cfg2.injection_budget.enabled);
+    assert!(!cfg2.injection_budget.enabled);
     assert_eq!(cfg2.injection_budget.max_injection_tokens, 800);
     assert_eq!(cfg2.injection_budget.max_rag_tokens, 300);
     assert_eq!(
@@ -778,7 +807,7 @@ order = ["behavior", "knowledge", "rag", "style", "memory"]
     // serde JSON 往返保持类型
     let json = serde_json::to_string(&cfg2).unwrap();
     let back: RamariaConfig = serde_json::from_str(&json).unwrap();
-    assert!(back.injection_budget.enabled);
+    assert!(!back.injection_budget.enabled);
     assert_eq!(back.injection_budget.order, cfg2.injection_budget.order);
 }
 
@@ -789,12 +818,12 @@ fn injection_budget_flat_map_includes_group() {
     let flat = config_sync_flatten(&cfg);
     assert_eq!(
         flat.get("injection_budget.enabled"),
-        Some(&serde_json::json!(false)),
+        Some(&serde_json::json!(true)),
         "协调预算组应参与 DB settings 扁平同步"
     );
     assert_eq!(
         flat.get("injection_budget.max_injection_tokens"),
-        Some(&serde_json::json!(1000))
+        Some(&serde_json::json!(2400))
     );
 }
 

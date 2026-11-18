@@ -242,10 +242,10 @@ impl std::fmt::Display for InjectionSlot {
 ///
 /// 职责:
 /// - 为"RAG 基座 + 四层注入"建立统一协调池：`max_injection_tokens` 限定
-///   RAG 摘要与四层注入块合计的 token 上限（固定骨架不计入池），超限时按
-///   `order` 从低优先通道开始整块丢弃，高优先内容完整保留。
-/// - 阶段一默认关闭（`enabled=false`）：不启用时走既有各层独立预算 +
-///   `apply_token_budget` 整条截断路径，行为与既有版本逐字段等价。
+///   RAG 摘要与可裁注入块合计的 token 上限（固定骨架与行为层不计入池），
+///   超限时按 `order` 从低优先通道开始整块丢弃，高优先内容完整保留。
+/// - 默认启用（`enabled=true`）：不启用时走既有各层独立预算 +
+///   `apply_token_budget` 整条截断路径，行为与关池路径逐字段等价。
 /// - 通道内渲染预算（行为/知识/脉络的字符预算）不受本池替代，本池是
 ///   通道之上的"第二道总闸"。
 ///
@@ -254,14 +254,16 @@ impl std::fmt::Display for InjectionSlot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InjectionBudgetConfig {
-    /// 协调预算总开关（默认 false = 机制关闭，回退既有路径）。
+    /// 协调预算总开关（默认 true = 统一注入池生效）。
     pub enabled: bool,
-    /// RAG 摘要 + 四层注入合计 token 上限（默认 1000，机制起点非定稿值）。
+    /// RAG 摘要 + 可裁注入块合计 token 上限（默认 2400）。
     ///
     /// 说明:
-    /// - 固定骨架（角色层含底线/当前时间）不在池内，始终完整保留。
+    /// - 固定骨架（角色层含底线/当前时间）与行为层不在池内，始终完整保留。
+    /// - 实际生效上限还受上下文窗口四成约束，取两者较小值
+    ///   （见 [`Self::effective_max_injection_tokens`]）。
     /// - 超限时按 `order` 从低优先通道开始整块丢弃；最高优先通道单块仍超池
-    ///   时在句子边界截断兜底，保证"总注入 ≤ 本值"恒成立。
+    ///   时在句子边界截断兜底，保证"池内注入 ≤ 本值"恒成立。
     pub max_injection_tokens: usize,
     /// RAG 摘要独立 token 上限（默认 0）。
     ///
@@ -282,13 +284,12 @@ impl Default for InjectionBudgetConfig {
     /// 创建默认注入协调预算配置。
     ///
     /// 返回:
-    /// - 机制默认关闭（不改变既有行为）；预算上限为机制起点值（阶段一不定稿，
-    ///   参数定稿在阶段二/M8 数据 Gate 之后）。
+    /// - 机制默认启用（统一注入池生效）；预算上限 2400 token。
     /// - 默认保留顺序：RAG 基座 > 行为 > 知识 > 表达 > 脉络。
     fn default() -> Self {
         Self {
-            enabled: false,
-            max_injection_tokens: 1000,
+            enabled: true,
+            max_injection_tokens: 2400,
             max_rag_tokens: 0,
             order: vec![
                 InjectionSlot::Rag,
@@ -298,6 +299,25 @@ impl Default for InjectionBudgetConfig {
                 InjectionSlot::Memory,
             ],
         }
+    }
+}
+
+impl InjectionBudgetConfig {
+    /// 计算在给定上下文窗口下实际生效的池上限。
+    ///
+    /// 规则:
+    /// - 取 `max_injection_tokens` 与「上下文窗口四成」的较小值；
+    ///   窗口按整数运算 `context_window * 2 / 5`，不足 5 token 的窗口得 0。
+    /// - 窗口为 0（后端未声明能力）时池上限退化为 0，由调用方决定是否传入。
+    ///
+    /// 参数:
+    /// - `context_window`: 模型上下文窗口 token 总数（后端能力快照）。
+    ///
+    /// 返回:
+    /// - 生效的注入池 token 上限。
+    pub fn effective_max_injection_tokens(&self, context_window: usize) -> usize {
+        self.max_injection_tokens
+            .min(context_window.saturating_mul(2) / 5)
     }
 }
 

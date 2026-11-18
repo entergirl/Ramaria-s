@@ -316,7 +316,12 @@ pub(crate) async fn execute(
         });
 
         let (engine, backend, embedding_model_path) = match workspace
-            .open_condition_engine(condition, matrix.run.strict_isolation, &tier.product())
+            .open_condition_engine(
+                condition,
+                matrix.run.strict_isolation,
+                &tier.product(),
+                &matrix.run.config_overrides,
+            )
             .await
         {
             Ok(triple) => triple,
