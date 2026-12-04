@@ -186,6 +186,7 @@ async fn weighted_path_ranks_topic_relevant_first() {
 
     let mut retriever = Retriever::new();
     retriever.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: Uuid::new_v4(),
         summary: "用户讨论了Rust异步编程".to_string(),
         keywords: Some("Rust,编程".to_string()),
@@ -196,6 +197,7 @@ async fn weighted_path_ranks_topic_relevant_first() {
         last_accessed_at: None,
     });
     retriever.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: Uuid::new_v4(),
         summary: "用户和朋友去吃了火锅".to_string(),
         keywords: Some("社交,火锅".to_string()),
@@ -265,6 +267,7 @@ async fn weighted_path_produces_scored_narrative_units() {
         ("用户和朋友去吃了火锅", "社交,火锅", 1_i64),
     ] {
         retriever.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: Uuid::new_v4(),
             summary: summary.to_string(),
             keywords: Some(keywords.to_string()),
@@ -462,6 +465,7 @@ fn search_result_conversion_rules() {
         created_at: 1_700_000_000_000,
         last_accessed_at: None,
         doc_summary: "用户讨论了Rust".to_string(),
+        salience: Some(0.8),
     };
     let l1 = search_result_to_memory_l1(&l1_sr).expect("L1 结果应转换成功");
     assert_eq!(l1.id, l1_id);
@@ -483,6 +487,7 @@ fn search_result_conversion_rules() {
         created_at: 1_000,
         last_accessed_at: None,
         doc_summary: "事件摘要".to_string(),
+        salience: None,
     };
     assert!(
         search_result_to_memory_l1(&l2_sr).is_none(),

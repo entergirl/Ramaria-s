@@ -42,6 +42,7 @@ fn sample_rows() -> Vec<KeywordPoolRow> {
 
 fn l1_view(id: uuid::Uuid, persona: Option<&str>, keywords: Option<&str>) -> L1DocView {
     L1DocView {
+        evidence_notes: Vec::new(),
         id,
         summary: String::new(),
         keywords: keywords.map(|s| s.to_string()),

@@ -4,7 +4,8 @@
 //! - 实现标准 Reciprocal Rank Fusion (RRF) 融合算法
 //! - 统一入口 `rrf_fuse_optional` 支持向量 / BM25 / 图谱 / 关键词镜像任意通道组合
 //! - 权重按通道身份取值（向量恒 1.0），不随入参位置变化，避免配置串用
-//! - 通道缺席不产生贡献项；通道存在但文档未命中使用惩罚排名 (penalty rank)
+//! - 只对文档实际命中的通道求和：通道缺席与文档未命中都不产生惩罚项
+//! - `top_k` 只决定融合后的截断，不参与打分口径
 //! - 纯数学模块，零 I/O，不依赖数据库或异步运行时
 //!
 //! 通道组合说明:
@@ -99,8 +100,8 @@ pub struct FusedResult<I> {
 /// 四通道可选结果集合（按通道身份固定，权重不随调用位置变化）。
 ///
 /// 说明:
-/// - 通道缺席（None）→ 该项不参与融合（既不加分也不产生惩罚项）；
-/// - 通道存在但文档未命中 → 使用惩罚排名 `max(通道结果数, top_k) + 1`；
+/// - 通道缺席（None）→ 该项不参与融合（不加分，也不产生惩罚项）；
+/// - 通道存在但文档未命中 → 该项记 0 贡献（同样不产生惩罚项）；
 /// - 权重按身份取值：向量恒 1.0、BM25 取 `config.bm25_weight`、
 ///   图谱取 `config.graph_weight`、关键词镜像取 `config.keyword_weight`。
 ///
@@ -121,26 +122,12 @@ pub struct OptionalChannels<'a, I: Clone + std::hash::Hash + Eq> {
 // 核心融合函数
 // =========================================================
 
-/// 计算惩罚排名。
-///
-/// 当某文档不在某通道的返回结果中时，使用一个较大的排名作为惩罚。
-///
-/// 公式: penalty_rank = max(result_count, top_k) + 1
-///
-/// 说明:
-/// - `result_count` 是该通道本次返回的结果数；`top_k` 是融合后期望返回的最大条数。
-/// - 惩罚排名必须严格大于该通道的所有实际排名，否则深位命中（如通道超取后的
-///   第 60 名）会得到比"未命中"更低的贡献项，出现排序倒挂。
-/// - 通道结果数少于 `top_k` 时按 `top_k` 兜底，保持惩罚明显弱于任何可见排名。
-fn penalty_rank(top_k: usize, result_count: usize) -> f64 {
-    (result_count.max(top_k) + 1) as f64
-}
-
 /// 对任意通道组合执行 RRF 融合（单/双/三/四通道统一入口）。
 ///
 /// 说明:
-/// - 公式: `RRF_score = Σ_c weight_c / (k + rank_c)`，仅对"存在"的通道求和；
-///   文档未命中某存在通道时 rank_c 取惩罚排名。
+/// - 公式: `RRF_score = Σ_c weight_c / (k + rank_c)`，只对文档**实际命中**的通道求和；
+///   通道整体缺席或文档未命中该通道时该项记 0 贡献，不引入惩罚排名；
+/// - `top_k` 只决定融合结果的截断，不改变任何文档的分数或相对次序；
 /// - 原始分数按通道身份写入 `FusedResult` 的对应字段（关键词镜像不对外暴露原始分数）。
 ///
 /// 参数:
@@ -153,13 +140,6 @@ pub fn rrf_fuse_optional<I: Clone + std::hash::Hash + Eq + std::fmt::Debug>(
     channels: &OptionalChannels<'_, I>,
     config: &RrfConfig,
 ) -> Vec<FusedResult<I>> {
-    // 惩罚排名逐通道计算：不同通道的返回条数不同（如 BM25 超取、向量按 top_k 截断），
-    // 统一惩罚值会让"结果多的通道"的深位命中低于该通道的缺席惩罚。
-    let vector_penalty = channel_penalty(channels.vector, config.top_k);
-    let bm25_penalty = channel_penalty(channels.bm25, config.top_k);
-    let graph_penalty = channel_penalty(channels.graph, config.top_k);
-    let keyword_penalty = channel_penalty(channels.keyword, config.top_k);
-
     // 各通道排名映射：doc_id → (rank, raw_score)；缺席通道映射为 None
     let vector_ranks: Option<HashMap<&I, (f64, f64)>> = channels.vector.map(channel_rank_map);
     let bm25_ranks: Option<HashMap<&I, (f64, f64)>> = channels.bm25.map(channel_rank_map);
@@ -188,31 +168,30 @@ pub fn rrf_fuse_optional<I: Clone + std::hash::Hash + Eq + std::fmt::Debug>(
     let mut fused: Vec<FusedResult<I>> = all_ids
         .iter()
         .map(|id| {
-            let (v_rank, v_score) = rank_and_score(&vector_ranks, id, vector_penalty);
-            let (b_rank, b_score) = rank_and_score(&bm25_ranks, id, bm25_penalty);
-            let (g_rank, g_score) = rank_and_score(&graph_ranks, id, graph_penalty);
-            let (kw_rank, _) = rank_and_score(&keyword_ranks, id, keyword_penalty);
-
             let mut rrf_score = 0.0;
-            if channels.vector.is_some() {
-                rrf_score += 1.0 / (config.k + v_rank);
+
+            let vector_hit = rank_and_score(&vector_ranks, id);
+            if let Some((rank, _)) = vector_hit {
+                rrf_score += 1.0 / (config.k + rank);
             }
-            if channels.bm25.is_some() {
-                rrf_score += config.bm25_weight / (config.k + b_rank);
+            let bm25_hit = rank_and_score(&bm25_ranks, id);
+            if let Some((rank, _)) = bm25_hit {
+                rrf_score += config.bm25_weight / (config.k + rank);
             }
-            if channels.graph.is_some() {
-                rrf_score += config.graph_weight / (config.k + g_rank);
+            let graph_hit = rank_and_score(&graph_ranks, id);
+            if let Some((rank, _)) = graph_hit {
+                rrf_score += config.graph_weight / (config.k + rank);
             }
-            if channels.keyword.is_some() {
-                rrf_score += config.keyword_weight / (config.k + kw_rank);
+            if let Some((rank, _)) = rank_and_score(&keyword_ranks, id) {
+                rrf_score += config.keyword_weight / (config.k + rank);
             }
 
             FusedResult {
                 doc_id: (*id).clone(),
                 rrf_score,
-                vector_raw_score: v_score,
-                bm25_raw_score: b_score,
-                graph_raw_score: g_score,
+                vector_raw_score: vector_hit.map(|(_, score)| score),
+                bm25_raw_score: bm25_hit.map(|(_, score)| score),
+                graph_raw_score: graph_hit.map(|(_, score)| score),
             }
         })
         .collect();
@@ -336,7 +315,7 @@ pub fn rrf_fuse<I: Clone + std::hash::Hash + Eq + std::fmt::Debug>(
 /// 公式:
 /// - `RRF_score = [向量项] + bm25_weight·[BM25项] + graph_weight·[图谱项]
 ///                + keyword_weight·[关键词项]`
-/// - 文档未出现在某存在通道时，该项以惩罚排名计；通道整体缺席则不产生该项。
+/// - 仅对文档实际命中的通道求和；通道整体缺席或文档未命中该通道记 0 贡献。
 /// - 向量通道权重恒为 1（与既有融合公式一致，保证三通道既有贡献延续）。
 ///
 /// 参数:
@@ -366,14 +345,6 @@ pub fn rrf_fuse_with_keyword<I: Clone + std::hash::Hash + Eq + std::fmt::Debug>(
     )
 }
 
-/// 计算某通道的惩罚排名；通道缺席时返回 0（不会被使用）。
-fn channel_penalty<I: Clone + std::hash::Hash + Eq>(
-    channel: Option<&ChannelResult<I>>,
-    top_k: usize,
-) -> f64 {
-    channel.map_or(0.0, |ch| penalty_rank(top_k, ch.results.len()))
-}
-
 /// 构建通道排名映射：doc_id → (rank, raw_score)（索引 0 对应 rank=1）。
 fn channel_rank_map<I: Clone + std::hash::Hash + Eq>(
     ch: &ChannelResult<I>,
@@ -385,19 +356,12 @@ fn channel_rank_map<I: Clone + std::hash::Hash + Eq>(
         .collect()
 }
 
-/// 在排名映射中查询文档的 (rank, raw_score)；缺席或通道整体缺席时返回惩罚排名。
+/// 查询文档在某通道的 (rank, raw_score)；通道缺席或文档未命中返回 `None`。
 fn rank_and_score<I: Clone + std::hash::Hash + Eq>(
     ranks: &Option<std::collections::HashMap<&I, (f64, f64)>>,
     id: &I,
-    penalty: f64,
-) -> (f64, Option<f64>) {
-    match ranks {
-        Some(map) => map
-            .get(id)
-            .map(|(r, s)| (*r, Some(*s)))
-            .unwrap_or((penalty, None)),
-        None => (penalty, None),
-    }
+) -> Option<(f64, f64)> {
+    ranks.as_ref()?.get(id).copied()
 }
 
 // =========================================================

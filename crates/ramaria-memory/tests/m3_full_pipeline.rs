@@ -103,6 +103,7 @@ fn build_retriever(persona_uid: &str, l1s: &[(Uuid, String, String)]) -> Retriev
     let mut retriever = Retriever::new();
     for (id, summary, keywords) in l1s {
         retriever.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: *id,
             summary: summary.clone(),
             keywords: Some(keywords.clone()),

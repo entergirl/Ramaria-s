@@ -57,6 +57,7 @@ fn search_exact_top_k_truncation() {
     // 添加更多含相同关键词的文档
     for i in 0..5 {
         r.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: format!("文档{} 关于Rust", i),
             keywords: Some("Rust,测试".to_string()),
@@ -77,6 +78,7 @@ fn search_exact_sorts_by_match_count() {
     let mut r = Retriever::new();
     // 文档 A: 命中 1 个关键词
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "A".to_string(),
         keywords: Some("Rust".to_string()),
@@ -88,6 +90,7 @@ fn search_exact_sorts_by_match_count() {
     });
     // 文档 B: 命中 2 个关键词
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "B".to_string(),
         keywords: Some("Rust,编程,异步".to_string()),

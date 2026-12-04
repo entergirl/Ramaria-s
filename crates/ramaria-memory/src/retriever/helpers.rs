@@ -130,6 +130,43 @@ pub(super) fn parse_graph_label(
     })
 }
 
+/// 解析 label 的人格归属（融合前 persona 预过滤使用）。
+///
+/// 返回:
+/// - `graph:{entity}` → 实体键携带的人格归属；旧格式 / 无人格归属为 `None`；
+/// - `L1:{uuid}` / `L2:{id}` → 对应文档视图的 `persona_uid`；
+/// - 未知格式或视图内不存在的文档 → `None`。
+///
+/// 说明:
+/// - 只读取人格字段，不构造摘要，避免为每个候选重复解析展示文本；
+/// - 返回 `None` 表示"无可比归属"，调用方保留该候选（与融合后过滤口径一致）。
+pub(super) fn label_persona_uid(
+    label: &str,
+    l1_docs: &std::collections::HashMap<uuid::Uuid, super::types::L1DocView>,
+    l2_docs: &std::collections::HashMap<i64, super::types::L2DocView>,
+) -> Option<String> {
+    if let Some(entity) = label.strip_prefix("graph:") {
+        return crate::graph_retriever::split_graph_entity_key(entity)
+            .0
+            .map(str::to_string);
+    }
+    if let Some(uuid_str) = label
+        .strip_prefix("L1:")
+        .or_else(|| label.strip_prefix("l1:"))
+    {
+        let id = uuid::Uuid::parse_str(uuid_str).ok()?;
+        return l1_docs.get(&id).and_then(|doc| doc.persona_uid.clone());
+    }
+    if let Some(id_str) = label
+        .strip_prefix("L2:")
+        .or_else(|| label.strip_prefix("l2:"))
+    {
+        let id = id_str.parse::<i64>().ok()?;
+        return l2_docs.get(&id).map(|doc| doc.persona_uid.clone());
+    }
+    None
+}
+
 /// 从 RRF 融合结果的 label 解析出 doc_id 和文档摘要。
 ///
 /// 仅用于向量通道产生的 L1:/L2: 格式 label（BM25 已通过 `resolve_bm25_doc` 预解析，

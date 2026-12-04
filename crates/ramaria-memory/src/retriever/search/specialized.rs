@@ -111,6 +111,7 @@ impl Retriever {
                 created_at: doc.occurred_at,
                 last_accessed_at: doc.last_accessed_at,
                 doc_summary: doc.summary.clone(),
+                salience: Some(doc.salience),
             })
             .collect()
     }
@@ -184,6 +185,12 @@ impl Retriever {
                 continue;
             }
 
+            // salience 只对 L1 有真值；L2 按中性值处理。
+            let salience = match &doc_data.doc_id {
+                DocId::L1(id) => self.l1_docs.get(id).map(|doc| doc.salience),
+                _ => None,
+            };
+
             results.push(SearchResult {
                 doc_id: doc_data.doc_id,
                 layer: doc_data.layer,
@@ -196,6 +203,7 @@ impl Retriever {
                 created_at: doc_data.created_at,
                 last_accessed_at: doc_data.last_accessed_at,
                 doc_summary: doc_data.summary,
+                salience,
             });
 
             if results.len() >= request.top_k {

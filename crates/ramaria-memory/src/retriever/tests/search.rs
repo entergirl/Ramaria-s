@@ -5,6 +5,8 @@
 //! - 用例为确定性断言，可离线运行。
 
 use super::*;
+use crate::trace::DropReason;
+use ramaria_core::types::EvidenceNote;
 
 /// 向量检索失败必须可观测：本轮按无向量通道降级（不改变"无命中"语义），
 /// 失败次数累计可读，且不影响其他通道。
@@ -62,6 +64,7 @@ fn vector_channel_finds_indexed_l1_l2() {
     let l1_id = uuid::Uuid::new_v4();
     r.index_l1_with_vector(
         &L1DocView {
+            evidence_notes: Vec::new(),
             id: l1_id,
             summary: "用户喜欢打篮球，每周三晚上去球场".to_string(),
             keywords: None,
@@ -123,6 +126,7 @@ fn vector_channel_skipped_without_query_vector() {
     let mut r = Retriever::new();
     r.index_l1_with_vector(
         &L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: "用户喜欢打篮球".to_string(),
             keywords: None,
@@ -211,6 +215,7 @@ fn enable_vector_false_disables_vector_channel() {
     // 文档摘要不含查询 "篮球" 的 bigram（BM25 无法命中），仅靠向量通道召回
     r.index_l1_with_vector(
         &L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: "用户喜欢户外徒步与摄影".to_string(),
             keywords: None,
@@ -251,6 +256,7 @@ fn enable_vector_default_keeps_vector_hits() {
     // 仅向量可命中的文档（BM25 无法命中）
     r.index_l1_with_vector(
         &L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: "用户喜欢户外徒步与摄影".to_string(),
             keywords: None,
@@ -335,6 +341,7 @@ fn search_top_k_truncation() {
     // 添加更多文档
     for i in 0..10 {
         r.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: format!("文档{} 测试内容", i),
             keywords: Some("测试".to_string()),
@@ -445,5 +452,156 @@ fn search_result_contains_required_fields() {
         assert!(!sr.doc_summary.is_empty());
         assert!(sr.rrf_score > 0.0);
         assert!(sr.created_at > 0);
+    }
+}
+
+// =========================================================
+// persona 预过滤（融合前逐通道隔离）
+// =========================================================
+
+/// 关键词通道按指定顺序注入命中，关闭其余通道，使名次完全可控。
+fn keyword_only_retriever(docs: &[(&str, &str)]) -> (Retriever, Vec<String>) {
+    let mut r = Retriever::new();
+    r.config_mut().enable_bm25 = false;
+    r.config_mut().enable_vector = false;
+    r.config_mut().enable_graph = false;
+    let mut labels = Vec::new();
+    for (summary, persona) in docs {
+        let id = uuid::Uuid::new_v4();
+        r.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
+            id,
+            summary: summary.to_string(),
+            keywords: None,
+            persona_uid: Some(persona.to_string()),
+            created_at: 1_000,
+            occurred_at: 1_000,
+            salience: 0.5,
+            last_accessed_at: None,
+        });
+        labels.push(format!("L1:{id}"));
+    }
+    (r, labels)
+}
+
+/// 融合前完成 persona 隔离：其他人格占满通道高位时，目标人格候选仍进入融合结果。
+#[test]
+fn persona_prefilter_keeps_target_candidates_before_fusion() {
+    let (r, labels) = keyword_only_retriever(&[
+        ("其他人格甲", "char-a"),
+        ("其他人格乙", "char-a"),
+        ("其他人格丙", "char-a"),
+        ("其他人格丁", "char-a"),
+        ("目标人格一", "char-b"),
+        ("目标人格二", "char-b"),
+    ]);
+    let hits: Vec<(String, f64)> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| (label.clone(), 1.0 - index as f64 * 0.1))
+        .collect();
+    let req = SearchRequest {
+        query: "任意查询".to_string(),
+        persona_uid: Some("char-b".to_string()),
+        top_k: 2,
+        filter_share: false,
+    };
+
+    let results = r.search_with_keyword_hits(&req, None, Some(hits));
+    let ids: Vec<String> = results.iter().map(|sr| sr.doc_id.to_string()).collect();
+    assert_eq!(
+        ids,
+        vec![labels[4].clone(), labels[5].clone()],
+        "融合结果只能包含目标人格候选"
+    );
+}
+
+/// 轨迹只记录每个通道前 `top_k` 名内的 PersonaMismatch，深位不匹配不落轨迹。
+#[test]
+fn trace_records_persona_mismatch_within_channel_top_k_only() {
+    let (r, labels) = keyword_only_retriever(&[
+        ("其他人格甲", "char-a"),
+        ("其他人格乙", "char-a"),
+        ("其他人格丙", "char-a"),
+        ("目标人格一", "char-b"),
+    ]);
+    let hits: Vec<(String, f64)> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| (label.clone(), 1.0 - index as f64 * 0.1))
+        .collect();
+
+    let mut req = SearchRequest {
+        query: "任意查询".to_string(),
+        persona_uid: Some("char-b".to_string()),
+        top_k: 2,
+        filter_share: false,
+    };
+    let (_, trace) = r.search_traced(&req, None, Some(hits.clone()));
+    let mismatched: Vec<&str> = trace
+        .dropped
+        .iter()
+        .filter(|d| d.reason == DropReason::PersonaMismatch)
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(
+        mismatched,
+        vec![labels[0].as_str(), labels[1].as_str()],
+        "只记录通道前 2 名内的不匹配候选"
+    );
+
+    // top_k=1 时仅第 1 名落轨迹；第 2 名仍被过滤，但不产生轨迹条目
+    req.top_k = 1;
+    let (results, trace) = r.search_traced(&req, None, Some(hits));
+    let mismatched: Vec<&str> = trace
+        .dropped
+        .iter()
+        .filter(|d| d.reason == DropReason::PersonaMismatch)
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(mismatched, vec![labels[0].as_str()]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].doc_id.to_string(), labels[3]);
+}
+
+// =========================================================
+// 证据载荷（010）
+// =========================================================
+
+/// 证据文本与 who/time 进入 L1 索引文档：摘要不含这些词时仍可被 BM25 命中。
+#[test]
+fn bm25_index_includes_l1_evidence_notes() {
+    let mut r = Retriever::new();
+    r.config_mut().enable_vector = false;
+    r.config_mut().enable_graph = false;
+    r.config_mut().enable_keyword_channel = false;
+    r.index_l1(&L1DocView {
+        evidence_notes: vec![EvidenceNote::with_slots(
+            "周末去潜水",
+            Some("上周".to_string()),
+            Some("小林".to_string()),
+            None,
+        )],
+        id: uuid::Uuid::new_v4(),
+        summary: "日常闲聊".to_string(),
+        keywords: None,
+        persona_uid: Some("user-0001".to_string()),
+        created_at: 1_000,
+        occurred_at: 1_000,
+        salience: 0.5,
+        last_accessed_at: None,
+    });
+
+    for query in ["潜水", "小林", "上周"] {
+        let req = SearchRequest {
+            query: query.to_string(),
+            persona_uid: None,
+            top_k: 5,
+            filter_share: false,
+        };
+        assert!(
+            !r.search(&req, None).is_empty(),
+            "证据字段应进入索引文档（query={query}）"
+        );
     }
 }

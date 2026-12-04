@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::bm25::DocId;
+use ramaria_core::types::EvidenceNote;
 
 /// 默认 core 检索配置组装后的 RagConfig 与 `RagConfig::default()` 一致（行为等价）。
 #[test]
@@ -98,6 +99,7 @@ fn make_test_result(summary: &str, layer: &str, share: Option<f64>, score: f64) 
         created_at: 1000,
         last_accessed_at: None,
         doc_summary: summary.to_string(),
+        salience: (layer == "l1").then_some(0.5),
     }
 }
 
@@ -411,4 +413,75 @@ fn l1_line_zero_budget_is_empty() {
         format_l1_memory_unit_text(Some("夜间"), "摘要", None, None, 0.5, 0),
         ""
     );
+}
+
+// =========================================================
+// 证据载荷（010）
+// =========================================================
+
+fn note(text: &str, who: Option<&str>, time: Option<&str>) -> EvidenceNote {
+    EvidenceNote::with_slots(
+        text,
+        time.map(str::to_string),
+        who.map(str::to_string),
+        None,
+    )
+}
+
+/// 摘要行之后追加证据段：最多 2 条，以 `；证据：` 起段。
+#[test]
+fn l1_line_appends_evidence_after_summary() {
+    let notes = vec![
+        note("每周三晚上都去球场", Some("小林"), Some("上周")),
+        note("最近迷上了潜水", None, None),
+    ];
+    let text =
+        format_l1_memory_unit_text_with_evidence(None, "聊到运动", None, None, &notes, 0.5, 120);
+
+    assert!(text.starts_with("(L1) 聊到运动 [score=0.50]；证据："));
+    assert!(text.contains("每周三晚上都去球场"));
+    assert!(text.contains("；最近迷上了潜水"));
+}
+
+/// 无证据时与旧格式逐字一致。
+#[test]
+fn l1_line_without_evidence_matches_legacy() {
+    let legacy = format_l1_memory_unit_text(Some("夜间"), "聊到加班", None, None, 0.5, 120);
+    let with_empty = format_l1_memory_unit_text_with_evidence(
+        Some("夜间"),
+        "聊到加班",
+        None,
+        None,
+        &[],
+        0.5,
+        120,
+    );
+    assert_eq!(with_empty, legacy);
+}
+
+/// 证据按条独立裁剪：每条不超过 60 字、最多 2 条、空证据跳过，摘要行不受影响。
+#[test]
+fn evidence_notes_are_clipped_per_note() {
+    let long = "证".repeat(100);
+    let notes = vec![
+        note(&long, None, None),
+        note("   ", None, None),
+        note("第二条证据", None, None),
+        note("第三条不应出现", None, None),
+    ];
+    let text = format_l1_memory_unit_text_with_evidence(
+        None,
+        "摘要不受影响",
+        None,
+        None,
+        &notes,
+        0.4,
+        120,
+    );
+
+    assert!(text.starts_with("(L1) 摘要不受影响 [score=0.40]；证据："));
+    assert!(!text.contains(&long), "超长证据应被截断");
+    assert!(text.contains('…'), "截断应带省略号");
+    assert!(text.contains("；第二条证据"));
+    assert!(!text.contains("第三条不应出现"), "最多只追加 2 条证据");
 }

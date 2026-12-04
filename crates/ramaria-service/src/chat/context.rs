@@ -9,6 +9,8 @@
 //!   （步骤实现在 `context/prompt`，本文件只保留召回与素材装载）
 //! - 隐私：日志只记人格与长度口径，不记素材与提示词内容
 
+use std::collections::HashSet;
+
 use ramaria_core::config::RamariaConfig;
 use ramaria_core::error::RamariaResult;
 use ramaria_core::traits::{ChatMessage, StorageBackend};
@@ -38,11 +40,46 @@ pub(crate) use prompt::{step_apply_token_budget, step_build_prompt, step_build_r
 /// 角色沉浸指令标记（幂等判定与请求断言用）。
 pub(super) const ROLE_IMMERSION_MARKER: &str = "【角色沉浸要求】";
 
+/// 单个 L2 事件最多注入的原文片段段数（条目级整块取舍）。
+const L2_EXCERPT_MAX_SEGMENTS: usize = 2;
+
 /// 角色沉浸指令原文（`[backend].role_immersion` 为 system / user 时注入）。
 pub(super) const ROLE_IMMERSION_DIRECTIVE: &str = r#"【角色沉浸要求】这段思考对方看不到，你必须先想清楚再开口：
 1. 以角色第一人称思考：对方这句话什么意思、现在什么情境、我什么心情。
 2. 定下这次要回几条、每条说什么，再逐条想措辞。
 3. 开口前必须检查：分句是否都用「||」隔开、是否残留换行或逗号连缀、有没有把思考里的话写进回复；不合格就重写。"#;
+
+// =========================================================
+// 检索查询清洗
+// =========================================================
+
+/// 题面时间前缀（评测语料在问题开头注入的 `（提问时间：YYYY-MM-DD）`）。
+const QUESTION_TIME_PREFIX: &str = "（提问时间：";
+
+/// 题面时间前缀的结束括号。
+const QUESTION_TIME_CLOSE: char = '）';
+
+/// 剥离题面开头的 `（提问时间：…）`，只用于检索查询。
+///
+/// 参数:
+/// - `message`: 用户消息原文。
+///
+/// 返回:
+/// - 前缀之后的内容（去掉前导空白）；无该前缀、前缀未闭合或不在开头时原样返回。
+///   题面只有前缀时返回空串，调用方按空查询跳过召回。
+///
+/// 说明:
+/// - 日期由调用方以 `as_of` 传入（评测题面），不参与检索文本；生成请求仍使用原文；
+/// - 只剥离开头且闭合的完整前缀，避免误伤正文中的同类字样。
+pub(crate) fn strip_question_time_prefix(message: &str) -> &str {
+    let Some(rest) = message.strip_prefix(QUESTION_TIME_PREFIX) else {
+        return message;
+    };
+    let Some(end) = rest.find(QUESTION_TIME_CLOSE) else {
+        return message;
+    };
+    rest[end + QUESTION_TIME_CLOSE.len_utf8()..].trim_start()
+}
 
 // =========================================================
 // 步骤实现：记忆召回与素材装载
@@ -66,6 +103,8 @@ pub(super) const ROLE_IMMERSION_DIRECTIVE: &str = r#"【角色沉浸要求】这
 ///   片段闸门开启时另附一条 `L1Excerpt` 原文片段候选；预置上下文与空查询时为空）。
 ///
 /// 说明:
+/// - 检索查询在进入装配前剥离题面开头的时间前缀（`（提问时间：…）`），日期只由
+///   `as_of` 承担过滤与衰减基准；生成请求的原始消息不受影响；
 /// - 条数配额在构造召回输入前解析：`l1/l2/rag_max_memories` 与 `utt.retrieve_top_k`
 ///   为 0 时按候选单元均长与预算估算（显式非 0 值优先）；
 /// - L1 区间片段受 `[injection].utt` × `[utt].enabled` × 宿主策略 × 人格白名单 ×
@@ -116,9 +155,13 @@ pub(crate) async fn step_recall(
         ));
     }
 
+    // 检索查询剥离题面时间前缀：日期只作为 as_of（调用方传入），不进入检索文本；
+    // 生成请求仍使用原始消息（语义不变）。
+    let query = strip_question_time_prefix(message);
+
     // 无检索输入（主动生成的轻触达场景无锚点）：跳过召回，避免空查询触发嵌入调用；
     // 既有对话路径消息非空，行为不变
-    if message.trim().is_empty() {
+    if query.trim().is_empty() {
         tracing::debug!(persona = %persona, "查询为空，跳过记忆召回");
         return Ok((None, Vec::new(), None, None, Vec::new()));
     }
@@ -194,7 +237,7 @@ pub(crate) async fn step_recall(
         keyword_mirror: &*keyword_mirror,
         storage,
         embedding: embedding.as_deref(),
-        query: message,
+        query,
         persona_uid: Some(persona),
         persona_kind,
         retrieval: &retrieval,
@@ -273,10 +316,13 @@ pub(crate) async fn step_recall(
 
     // 结构化召回单元：正文与摘要路同格式，分数取衰减后融合分；
     // L1 命中回查 L1 行（时段 / 氛围 / 实体槽位），并在片段闸门开启时按消息区间
-    // 追加一条独立 `L1Excerpt` 候选（分数沿用该 L1 命中，与摘要同分参与贪心）。
+    // 追加一条独立 `L1Excerpt` 候选（分数沿用该 L1 命中，与摘要同分参与贪心）；
+    // L2 命中经 `event_sources` 溯源到源 L1 区间，追加 `L2Excerpt`（每事件最多 2 段）。
+    // 同一 (会话, 起, 止) 区间只保留先构造的片段（L1Excerpt 与 L2Excerpt 共用去重集合）。
     let max_summary_chars = config.retrieval.rag_max_summary_chars as usize;
     let excerpt_max_chars = config.utt.excerpt_max_chars as usize;
     let mut memory_units: Vec<MemoryUnit> = Vec::with_capacity(hits.len());
+    let mut excerpt_intervals: HashSet<(Uuid, Uuid, Uuid)> = HashSet::new();
     for hit in &hits {
         let l1 = if hit.layer == "l1" {
             match parse_l1_hit_id(&hit.id) {
@@ -301,31 +347,109 @@ pub(crate) async fn step_recall(
         if !excerpt_allowed {
             continue;
         }
-        let Some(l1) = l1.as_ref() else { continue };
-        let (Some(start), Some(end)) = (l1.start_msg_id, l1.end_msg_id) else {
-            continue;
-        };
-        let messages = match storage
-            .list_messages_between(l1.session_id, start, end)
-            .await
-        {
-            Ok(messages) => messages,
-            Err(e) => {
-                tracing::warn!(%e, "L1 区间消息读取失败，跳过原文片段");
-                continue;
+
+        match hit.layer.as_str() {
+            "l1" => {
+                let Some(l1) = l1.as_ref() else { continue };
+                let (Some(start), Some(end)) = (l1.start_msg_id, l1.end_msg_id) else {
+                    continue;
+                };
+                if !excerpt_intervals.insert((l1.session_id, start, end)) {
+                    continue;
+                }
+                let messages = match storage
+                    .list_messages_between(l1.session_id, start, end)
+                    .await
+                {
+                    Ok(messages) => messages,
+                    Err(e) => {
+                        tracing::warn!(%e, "L1 区间消息读取失败，跳过原文片段");
+                        continue;
+                    }
+                };
+                let text =
+                    render_message_excerpt(&messages, persona, &persona_name, excerpt_max_chars);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                memory_units.push(MemoryUnit {
+                    kind: MemoryUnitKind::L1Excerpt,
+                    id: format!("{}#excerpt", hit.id),
+                    text,
+                    score: hit.score,
+                    created_at: hit.created_at,
+                });
             }
-        };
-        let text = render_message_excerpt(&messages, persona, &persona_name, excerpt_max_chars);
-        if text.trim().is_empty() {
-            continue;
+            "l2" => {
+                let Some(event_id) = parse_l2_hit_id(&hit.id) else {
+                    continue;
+                };
+                let sources = match storage.list_event_sources_by_event(event_id).await {
+                    Ok(sources) => sources,
+                    Err(e) => {
+                        tracing::warn!(%e, "事件来源读取失败，跳过 L2 原文片段");
+                        continue;
+                    }
+                };
+                let mut appended = 0usize;
+                for source in sources {
+                    if appended >= L2_EXCERPT_MAX_SEGMENTS {
+                        break;
+                    }
+                    let source_l1 = match storage.get_memory_l1(source.l1_id).await {
+                        Ok(Some(row)) => row,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            tracing::warn!(%e, "事件源 L1 读取失败，跳过该段原文片段");
+                            continue;
+                        }
+                    };
+                    // 人格隔离：只取目标人格或无主的源 L1，跨人格线索不进入原文。
+                    if source_l1
+                        .persona_uid
+                        .as_deref()
+                        .is_some_and(|uid| uid != persona)
+                    {
+                        continue;
+                    }
+                    let (Some(start), Some(end)) = (source_l1.start_msg_id, source_l1.end_msg_id)
+                    else {
+                        continue;
+                    };
+                    if !excerpt_intervals.insert((source_l1.session_id, start, end)) {
+                        continue;
+                    }
+                    let messages = match storage
+                        .list_messages_between(source_l1.session_id, start, end)
+                        .await
+                    {
+                        Ok(messages) => messages,
+                        Err(e) => {
+                            tracing::warn!(%e, "事件源 L1 区间消息读取失败，跳过该段原文片段");
+                            continue;
+                        }
+                    };
+                    let text = render_message_excerpt(
+                        &messages,
+                        persona,
+                        &persona_name,
+                        excerpt_max_chars,
+                    );
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    memory_units.push(MemoryUnit {
+                        kind: MemoryUnitKind::L2Excerpt,
+                        id: format!("{}#excerpt:{}", hit.id, source_l1.id),
+                        text,
+                        score: hit.score,
+                        created_at: hit.created_at,
+                    });
+                    appended += 1;
+                }
+            }
+            _ => {}
         }
-        memory_units.push(MemoryUnit {
-            kind: MemoryUnitKind::L1Excerpt,
-            id: format!("{}#excerpt", hit.id),
-            text,
-            score: hit.score,
-            created_at: hit.created_at,
-        });
     }
 
     Ok((
@@ -346,6 +470,13 @@ fn parse_l1_hit_id(id: &str) -> Option<Uuid> {
     id.strip_prefix("L1:")
         .or_else(|| id.strip_prefix("l1:"))
         .and_then(|raw| Uuid::parse_str(raw).ok())
+}
+
+/// 从召回标识（`L2:{id}`）解析事件主键。
+fn parse_l2_hit_id(id: &str) -> Option<i64> {
+    id.strip_prefix("L2:")
+        .or_else(|| id.strip_prefix("l2:"))
+        .and_then(|raw| raw.parse().ok())
 }
 
 /// 裁剪记忆上下文与原文片段（两条路各自独立预算）。
@@ -424,6 +555,8 @@ pub(crate) async fn step_load_narrative(
     if eval.is_some_and(|options| !options.mask.narrative) {
         return ramaria_memory::chat::NarrativeMaterial::default();
     }
+    // 脉络话题相关性同样用清洗后的检索查询（题面时间前缀不参与匹配）
+    let query = strip_question_time_prefix(message);
     let retriever = engine.retriever_slot();
     load_narrative_material(
         storage,
@@ -432,7 +565,7 @@ pub(crate) async fn step_load_narrative(
         &config.decay,
         config.injection.narrative,
         persona,
-        message,
+        query,
     )
     .await
 }
@@ -509,11 +642,12 @@ pub(crate) async fn step_load_knowledge(
         return Vec::new();
     }
     if config.injection.knowledge && config.knowledge.auto_fact_detect {
+        // 知识层检索同样用清洗后的查询（题面时间前缀不参与匹配）
         ramaria_memory::fact::retriever::load_knowledge_facts_for_query(
             storage,
             &config.knowledge,
             persona,
-            message,
+            strip_question_time_prefix(message),
         )
         .await
     } else {
@@ -547,7 +681,7 @@ pub(crate) async fn step_load_examples(
 
 #[cfg(test)]
 mod tests {
-    use super::clip_memory;
+    use super::{clip_memory, strip_question_time_prefix};
 
     /// 摘要预算只裁摘要路：原文 600 字符不被 800 预算影响。
     #[test]
@@ -577,5 +711,44 @@ mod tests {
         let (memory, utt) = clip_memory(Some(memory), Some(utt), None, 200);
         assert_eq!(memory.map_or(0, |text| text.chars().count()), 1200);
         assert_eq!(utt.map_or(0, |text| text.chars().count()), 200);
+    }
+
+    // ---- 检索查询清洗 ----
+
+    /// 开头的题面时间前缀被剥离（含其后的前导空白）。
+    #[test]
+    fn strips_leading_question_time_prefix() {
+        assert_eq!(
+            strip_question_time_prefix("（提问时间：2025-06-15）我记得那次分享"),
+            "我记得那次分享"
+        );
+        assert_eq!(
+            strip_question_time_prefix("（提问时间：2025-06-15）  我记得那次分享"),
+            "我记得那次分享"
+        );
+    }
+
+    /// 无前缀的消息原样返回。
+    #[test]
+    fn keeps_message_without_prefix() {
+        assert_eq!(
+            strip_question_time_prefix("我记得那次分享"),
+            "我记得那次分享"
+        );
+    }
+
+    /// 前缀不在开头或未闭合时原样返回，不误伤正文。
+    #[test]
+    fn keeps_incomplete_or_embedded_prefix() {
+        let embedded = "我记得（提问时间：2025-06-15）那次分享";
+        assert_eq!(strip_question_time_prefix(embedded), embedded);
+        let unclosed = "（提问时间：2025-06-15 我记得那次分享";
+        assert_eq!(strip_question_time_prefix(unclosed), unclosed);
+    }
+
+    /// 题面只有前缀：返回空串，调用方按空查询跳过召回。
+    #[test]
+    fn prefix_only_message_becomes_empty() {
+        assert_eq!(strip_question_time_prefix("（提问时间：2025-06-15）"), "");
     }
 }

@@ -14,6 +14,7 @@ use ramaria_memory::retriever::{L1DocView, L2DocView};
 /// `MemoryL1` → 检索视图。
 pub(super) fn l1_view(l1: &MemoryL1) -> L1DocView {
     L1DocView {
+        evidence_notes: l1.evidence_notes.clone().unwrap_or_default(),
         id: l1.id,
         summary: l1.summary.clone(),
         keywords: l1.keywords.clone(),

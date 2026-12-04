@@ -47,6 +47,7 @@ fn default_config_is_valid() {
     assert!(cfg.retrieval.rag_include_graph_entities);
 
     // 衰减参数
+    assert!(cfg.decay.enabled, "默认启用衰减");
     assert_eq!(cfg.decay.s_l0, 10);
     assert_eq!(cfg.decay.s_l1, 30);
     assert_eq!(cfg.decay.s_l2, 60);
@@ -663,6 +664,7 @@ log_full_prompt = true
     assert_eq!(cfg.paths.config_dir, "");
 
     // 衰减组
+    assert!(cfg.decay.enabled, "缺 enabled 应回退默认 true");
     assert_eq!(cfg.decay.s_l0, 5);
     assert_eq!(cfg.decay.s_l1, 30);
     assert!(cfg.decay.enable_access_boost);

@@ -249,6 +249,7 @@ mod tests {
         let mut r = Retriever::new();
 
         r.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: "用户讨论了Rust异步编程的技术细节".to_string(),
             keywords: Some("Rust,编程,异步".to_string()),
@@ -259,6 +260,7 @@ mod tests {
             last_accessed_at: None,
         });
         r.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: "用户和朋友去吃火锅，聊了工作压力".to_string(),
             keywords: Some("社交,火锅,工作压力".to_string()),
@@ -269,6 +271,7 @@ mod tests {
             last_accessed_at: None,
         });
         r.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: "用户周末去爬山，感觉身心放松".to_string(),
             keywords: Some("运动,爬山,放松".to_string()),

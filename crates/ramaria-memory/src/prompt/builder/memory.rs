@@ -183,7 +183,7 @@ fn build_memory_selected(
         .iter()
         .filter(|unit| match unit.kind {
             MemoryUnitKind::L1Summary | MemoryUnitKind::L2Event => config.include_memory_rag,
-            MemoryUnitKind::L1Excerpt => config.include_utt,
+            MemoryUnitKind::L1Excerpt | MemoryUnitKind::L2Excerpt => config.include_utt,
             MemoryUnitKind::RecentNarrative => config.include_narrative,
         })
         .cloned()
@@ -194,6 +194,20 @@ fn build_memory_selected(
 
     let selection = select_memory_units(&candidates, budget);
 
+    // 归因指标：层内归一前后选中 L1 条数（前 = 候选池，后 = 实际入选）。
+    tracing::debug!(
+        l1_candidates = candidates
+            .iter()
+            .filter(|unit| unit.kind == MemoryUnitKind::L1Summary)
+            .count(),
+        l1_selected = selection
+            .units
+            .iter()
+            .filter(|unit| unit.kind == MemoryUnitKind::L1Summary)
+            .count(),
+        "层内归一对 L1 入选条数的影响（前 = 候选，后 = 入选）"
+    );
+
     let mut recall_lines: Vec<&str> = Vec::new();
     let mut excerpt_lines: Vec<&str> = Vec::new();
     let mut narrative_units: Vec<&MemoryUnit> = Vec::new();
@@ -202,7 +216,9 @@ fn build_memory_selected(
             MemoryUnitKind::L1Summary | MemoryUnitKind::L2Event => {
                 recall_lines.push(unit.text.as_str())
             }
-            MemoryUnitKind::L1Excerpt => excerpt_lines.push(unit.text.as_str()),
+            MemoryUnitKind::L1Excerpt | MemoryUnitKind::L2Excerpt => {
+                excerpt_lines.push(unit.text.as_str())
+            }
             MemoryUnitKind::RecentNarrative => narrative_units.push(unit),
         }
     }

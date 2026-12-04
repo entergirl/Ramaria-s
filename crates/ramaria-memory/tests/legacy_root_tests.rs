@@ -41,6 +41,7 @@ fn retriever_lru_eviction() {
     // 添加 10 条文档（created_at 递增）
     for i in 0..10u64 {
         let doc = L1DocView {
+            evidence_notes: Vec::new(),
             id: Uuid::new_v4(),
             summary: format!("这是第 {} 条测试文档", i + 1),
             keywords: Some(format!("测试,文档{}", i)),
@@ -67,6 +68,7 @@ fn retriever_remove_l1() {
     let doc_id = Uuid::new_v4();
 
     let doc = L1DocView {
+        evidence_notes: Vec::new(),
         id: doc_id,
         summary: "可删除的测试文档".to_string(),
         keywords: Some("删除,测试".to_string()),
@@ -96,6 +98,7 @@ fn retriever_lru_unlimited() {
     // 添加 20 条文档（远超默认上限）
     for i in 0..20u64 {
         let doc = L1DocView {
+            evidence_notes: Vec::new(),
             id: Uuid::new_v4(),
             summary: format!("文档 {}", i),
             keywords: None,

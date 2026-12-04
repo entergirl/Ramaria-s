@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use crate::retriever::SearchResult;
 use ramaria_core::config::RetrievalConfig;
-use ramaria_core::types::PersonaKind;
+use ramaria_core::types::{EvidenceNote, PersonaKind};
 
 // =========================================================
 // 配置
@@ -253,6 +253,89 @@ fn single_line(text: &str) -> String {
 /// 返回:
 /// - 单行单元正文；`max_chars = 0` 时为空串。
 pub fn format_l1_memory_unit_text(
+    time_period: Option<&str>,
+    summary: &str,
+    atmosphere: Option<&str>,
+    context_json: Option<&str>,
+    score: f64,
+    max_chars: usize,
+) -> String {
+    format_l1_memory_unit_text_with_evidence(
+        time_period,
+        summary,
+        atmosphere,
+        context_json,
+        &[],
+        score,
+        max_chars,
+    )
+}
+
+/// 渲染 L1 记忆单元正文，并在独立段追加 1–2 条证据线索。
+///
+/// 规则:
+/// - 摘要行沿用 [`format_l1_memory_unit_text`] 的全部裁剪口径（`max_chars` 只约束摘要行）；
+/// - 证据段独立裁剪：最多 2 条、每条不超过 [`EVIDENCE_NOTE_MAX_CHARS`] 字，
+///   以 `；证据：` 起段、条目之间以 `；` 分隔；
+/// - 无证据或证据全为空 → 与现行格式逐字一致。
+///
+/// 参数:
+/// - `time_period` / `summary` / `atmosphere` / `context_json` / `score` / `max_chars`:
+///   同 [`format_l1_memory_unit_text`]；
+/// - `evidence_notes`: L1 结构化证据线索。
+pub fn format_l1_memory_unit_text_with_evidence(
+    time_period: Option<&str>,
+    summary: &str,
+    atmosphere: Option<&str>,
+    context_json: Option<&str>,
+    evidence_notes: &[EvidenceNote],
+    score: f64,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut text = format_l1_base_line(
+        time_period,
+        summary,
+        atmosphere,
+        context_json,
+        score,
+        max_chars,
+    );
+    append_evidence_notes(&mut text, evidence_notes);
+    text
+}
+
+/// 证据条目单条字符上限。
+const EVIDENCE_NOTE_MAX_CHARS: usize = 60;
+/// 单条注入行追加的证据条数上限。
+const EVIDENCE_MAX_NOTES: usize = 2;
+
+/// 在摘要行末尾追加证据段（独立裁剪，不改变摘要行的裁剪结果）。
+fn append_evidence_notes(text: &mut String, notes: &[EvidenceNote]) {
+    let mut appended = 0usize;
+    for note in notes {
+        if appended >= EVIDENCE_MAX_NOTES {
+            break;
+        }
+        let note_text = single_line(&note.text);
+        if note_text.is_empty() {
+            continue;
+        }
+        let note_text = ramaria_core::text::truncate_chars(&note_text, EVIDENCE_NOTE_MAX_CHARS);
+        if appended == 0 {
+            text.push_str("；证据：");
+        } else {
+            text.push('；');
+        }
+        text.push_str(&note_text);
+        appended += 1;
+    }
+}
+
+/// 渲染不含证据段的 L1 单元正文（时段 + 摘要 + 氛围 + 实体槽位）。
+fn format_l1_base_line(
     time_period: Option<&str>,
     summary: &str,
     atmosphere: Option<&str>,

@@ -39,6 +39,15 @@ pub trait RetrieverSource {
     /// - `f`: 回调；参数为 `Some(&Retriever)`（已加载）或 `None`（未加载）。
     fn with_retriever<R>(&self, f: impl FnOnce(Option<&Retriever>) -> R) -> R;
 
+    /// 返回索引内活跃人格数（persona 预过滤的候选放大系数）。
+    ///
+    /// 口径:
+    /// - 委托 `Retriever::active_persona_count`（L1+L2 的 persona_uid 去重数）；
+    /// - 检索器未加载时返回 1，按单人格处理，候选量不被放大。
+    fn active_persona_count(&self) -> usize {
+        self.with_retriever(|retriever| retriever.map_or(1, Retriever::active_persona_count))
+    }
+
     /// 在检索器读锁内执行脉络加权检索（未加载 → 空结果）。
     ///
     /// 用途:

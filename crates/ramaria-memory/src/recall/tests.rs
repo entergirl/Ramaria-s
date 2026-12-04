@@ -4,9 +4,11 @@
 //! - 位于 recall 模块内，经 use super::* 取用被测项（含私有项）。
 //! - 由 recall.rs 以 #[cfg(test)] mod tests; 收纳，与生产代码物理隔离。
 //! - 用例为确定性断言，可离线运行。
+use super::assemble::sort_results_by_layer_normalized;
 use super::*;
+use crate::bm25::DocId;
 use crate::keyword::service::KeywordService;
-use crate::retriever::{L1DocView, L2DocView, Retriever, UttDocView};
+use crate::retriever::{L1DocView, L2DocView, Retriever, SearchResult, UttDocView};
 use crate::trace::{DropReason, RecallTrace, TraceChannel};
 use ramaria_core::config::RamariaConfig;
 use ramaria_core::traits::StorageBackend;
@@ -35,6 +37,7 @@ fn config() -> RamariaConfig {
 fn seeded_retriever(summary: &str, persona_uid: &str) -> RwLock<Retriever> {
     let mut retriever = Retriever::new();
     retriever.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: Uuid::new_v4(),
         summary: summary.to_string(),
         keywords: Some("工作压力,加班".to_string()),
@@ -209,6 +212,7 @@ async fn memory_layer_switch_filters_sublayers() {
     {
         let mut guard = retriever.write().expect("锁可用");
         guard.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: Uuid::new_v4(),
             summary: "用户最近工作压力很大（摘要侧）".to_string(),
             keywords: Some("工作压力".to_string()),
@@ -540,6 +544,7 @@ async fn both_handles_produce_identical_output() {
 
     // 两份内容相同的索引（文档 id 不同，不参与文本/分数比对）
     let make_doc = || L1DocView {
+        evidence_notes: Vec::new(),
         id: Uuid::new_v4(),
         summary: "用户最近工作压力很大".to_string(),
         keywords: Some("工作压力,加班".to_string()),
@@ -628,6 +633,7 @@ fn seeded_retriever_two_hits(persona_uid: &str) -> RwLock<Retriever> {
     {
         let at = 1_000 + offset as i64;
         retriever.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: Uuid::new_v4(),
             summary: summary.to_string(),
             keywords: Some("工作压力,加班".to_string()),
@@ -806,6 +812,7 @@ async fn future_units_dropped_before_fusion() {
     {
         let mut guard = retriever.write().expect("锁可用");
         guard.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: l1_id,
             summary: "用户最近工作压力很大（历史摘要）".to_string(),
             keywords: Some("工作压力".to_string()),
@@ -1008,6 +1015,7 @@ async fn touch_disabled_skips_access_time_write() {
     let retriever = RwLock::new({
         let mut retriever = Retriever::new();
         retriever.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: l1_id,
             summary: "用户最近工作压力很大".to_string(),
             keywords: Some("工作压力".to_string()),
@@ -1102,6 +1110,7 @@ async fn layer_quotas_truncate_l1_and_keep_l2() {
             "工作压力缓解之后想出去旅行",
         ] {
             guard.index_l1(&L1DocView {
+                evidence_notes: Vec::new(),
                 id: Uuid::new_v4(),
                 summary: summary.to_string(),
                 keywords: Some("工作压力".to_string()),
@@ -1162,10 +1171,19 @@ async fn layer_quotas_truncate_l1_and_keep_l2() {
     let l2_hits = output.hits.iter().filter(|hit| hit.layer == "l2").count();
     assert_eq!(l1_hits, 2, "L1 按配额截断: {:?}", output.hits);
     assert_eq!(l2_hits, 1, "L2 候选不被 L1 挤占: {:?}", output.hits);
-    assert!(
-        output.hits.windows(2).all(|w| w[0].score >= w[1].score),
-        "配额截断保持分数降序"
-    );
+    // 层内归一后跨层绝对分不再单调；层内仍按衰减后分降序。
+    for layer in ["l1", "l2"] {
+        let scores: Vec<f64> = output
+            .hits
+            .iter()
+            .filter(|hit| hit.layer == layer)
+            .map(|hit| hit.score)
+            .collect();
+        assert!(
+            scores.windows(2).all(|w| w[0] >= w[1]),
+            "{layer} 层内保持分数降序: {scores:?}"
+        );
+    }
     assert_eq!(
         output.filtered_count,
         output.hits.len(),
@@ -1178,4 +1196,61 @@ async fn layer_quotas_truncate_l1_and_keep_l2() {
             .any(|d| d.reason == DropReason::LayerQuota),
         "超配额条目记 LayerQuota"
     );
+}
+
+// =========================================================
+// 层内归一（015）
+// =========================================================
+
+/// 构造排序用检索结果（只关心层与衰减后分）。
+fn ranked_result(layer: &str, label: &str, score: f64) -> SearchResult {
+    let doc_id = if layer == "l1" {
+        DocId::L1(Uuid::new_v4())
+    } else {
+        DocId::L2(label.len() as i64)
+    };
+    SearchResult {
+        doc_id,
+        layer: layer.to_string(),
+        rrf_score: score,
+        bm25_score: None,
+        vector_score: None,
+        graph_score: None,
+        persona_uid: Some("persona-0001".to_string()),
+        share: None,
+        created_at: 1_000,
+        last_accessed_at: None,
+        doc_summary: String::new(),
+        salience: (layer == "l1").then_some(0.5),
+    }
+}
+
+/// 归因指标：层内归一让 hits 窗口内的 L1 条数上升。
+///
+/// 旧：纯衰减分排序时 L2（10/9/8）挤满前 3，L1（3/2/1）为 0；
+/// 新：L1 除以本层最大值后最高项为 1.0，与 L2 最高项并列，稳定排序保留 L1 在前 → L1 = 1。
+#[test]
+fn layer_normalization_can_raise_l1_hits() {
+    let mut results = vec![
+        ranked_result("l1", "l1-a", 3.0),
+        ranked_result("l1", "l1-b", 2.0),
+        ranked_result("l1", "l1-c", 1.0),
+        ranked_result("l2", "l2-a", 10.0),
+        ranked_result("l2", "l2-b", 9.0),
+        ranked_result("l2", "l2-c", 8.0),
+    ];
+
+    let mut plain = results.clone();
+    plain.sort_by(|a, b| {
+        b.rrf_score
+            .partial_cmp(&a.rrf_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let l1_before = plain.iter().take(3).filter(|r| r.layer == "l1").count();
+
+    sort_results_by_layer_normalized(&mut results);
+    let l1_after = results.iter().take(3).filter(|r| r.layer == "l1").count();
+
+    assert_eq!(l1_before, 0, "纯衰减分序下前 3 无 L1");
+    assert!(l1_after > l1_before, "层内归一后 L1 条数应可能上升");
 }

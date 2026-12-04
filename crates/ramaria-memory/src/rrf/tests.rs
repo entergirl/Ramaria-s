@@ -11,17 +11,6 @@ fn make_channel<I: Clone + std::hash::Hash + Eq>(results: Vec<(I, f64)>) -> Chan
     ChannelResult { results }
 }
 
-// --- penalty_rank ---
-
-#[test]
-fn penalty_rank_formula() {
-    // 结果数不足 top_k → 按 top_k 兜底；结果数超过 top_k → 取结果数 + 1
-    assert!((penalty_rank(5, 0) - 6.0).abs() < 0.001);
-    assert!((penalty_rank(5, 3) - 6.0).abs() < 0.001);
-    assert!((penalty_rank(5, 96) - 97.0).abs() < 0.001);
-    assert!((penalty_rank(10, 10) - 11.0).abs() < 0.001);
-}
-
 // --- rrf_single_channel ---
 
 #[test]
@@ -86,7 +75,7 @@ fn two_channels_doc_in_both_ranks_higher() {
 }
 
 #[test]
-fn two_channels_penalty_applied() {
+fn two_channels_unhit_channel_contributes_zero() {
     let config = RrfConfig {
         top_k: 2,
         ..Default::default()
@@ -97,8 +86,14 @@ fn two_channels_penalty_applied() {
     let fused = rrf_two_channels(&vec, &bm25, &config);
     assert_eq!(fused.len(), 2);
 
-    // both should have penalty on the other channel
+    // 每篇文档只在自己命中的通道计分，另一通道记 0 贡献（无惩罚项）
     for result in &fused {
+        let expected = 1.0 / 61.0;
+        assert!(
+            (result.rrf_score - expected).abs() < 1e-9,
+            "{} 应只计命中通道的贡献",
+            result.doc_id
+        );
         if result.doc_id == "only_vec" {
             assert!(
                 result.bm25_raw_score.is_none(),
@@ -135,7 +130,7 @@ fn two_channels_one_empty() {
 
     let fused = rrf_two_channels(&vec, &bm25, &config);
     assert_eq!(fused.len(), 2);
-    // 仅向量通道有结果，BM25 用惩罚排名
+    // 仅向量通道有结果，BM25 空通道不产生贡献
     assert_eq!(fused[0].doc_id, "a");
 }
 
@@ -193,10 +188,8 @@ fn three_channels_empty() {
 
 #[test]
 fn rrf_score_formula_verification() {
-    // rank 1 在向量通道，不在其他通道
-    // RRF = 1/(60+1) + 1.0/(60+penalty) + 0.8/(60+penalty)
-    // BM25 / 图谱通道无结果 → penalty = max(0, 5) + 1 = 6
-    // RRF = 1/61 + 1.0/66 + 0.8/66 ≈ 0.01639 + 0.01515 + 0.01212 ≈ 0.04366
+    // 文档只在向量通道 rank 1 命中，其余通道未命中 → 记 0 贡献
+    // RRF = 1/(60+1)
     let config = RrfConfig {
         top_k: 5,
         ..Default::default()
@@ -207,7 +200,7 @@ fn rrf_score_formula_verification() {
 
     let fused = rrf_fuse(&vec, &bm25, &graph, &config);
     assert_eq!(fused.len(), 1);
-    let expected = 1.0 / 61.0 + 1.0 / 66.0 + 0.8 / 66.0;
+    let expected = 1.0 / 61.0;
     assert!(
         (fused[0].rrf_score - expected).abs() < 0.0001,
         "expected {:.6}, got {:.6}",
@@ -354,11 +347,11 @@ fn fusion_uses_channel_identity_weights() {
         },
         &config,
     );
-    // 两通道各 1 条结果 → penalty = max(1, 5) + 1 = 6 → k+penalty = 66；命中项 k+rank = 61
+    // 各文档只计自己命中通道的贡献：x 仅 BM25、y 仅图谱
     let x = fused.iter().find(|f| f.doc_id == "x").unwrap();
     let y = fused.iter().find(|f| f.doc_id == "y").unwrap();
-    assert!((x.rrf_score - (0.4 / 61.0 + 0.9 / 66.0)).abs() < 1e-9);
-    assert!((y.rrf_score - (0.4 / 66.0 + 0.9 / 61.0)).abs() < 1e-9);
+    assert!((x.rrf_score - 0.4 / 61.0).abs() < 1e-9);
+    assert!((y.rrf_score - 0.9 / 61.0).abs() < 1e-9);
     assert_eq!(
         fused[0].doc_id, "y",
         "graph_weight 更高时图谱独有命中应排前"
@@ -389,46 +382,52 @@ fn absent_channels_contribute_nothing() {
     assert!((fused[0].rrf_score - 1.0 / 61.0).abs() < 1e-9);
 }
 
-/// 通道实际结果数超过 `2*top_k+1` 时，惩罚排名按实际结果数计算，
-/// 深位命中（第 60 名）不会低于"未命中该通道"的惩罚项。
+/// 分数只看文档自身命中的通道：通道长度与 `top_k` 都不改变任何文档的分数。
 #[test]
-fn long_channel_penalty_uses_actual_result_count() {
-    // top_k=90 让向量独有命中（融合后第 2 名）仍在输出内，从而可观测 BM25 的惩罚项
-    let config = RrfConfig {
-        top_k: 90,
-        ..Default::default()
-    };
+fn scores_are_independent_of_channel_length_and_top_k() {
     let bm25_results: Vec<(String, f64)> = (1..=96).map(|rank| (format!("b{rank}"), 1.0)).collect();
     let bm25 = make_channel(bm25_results);
     let vec = make_channel(vec![("v".to_string(), 0.9)]);
 
-    let fused = rrf_fuse_optional(
+    let narrow = RrfConfig {
+        top_k: 90,
+        ..Default::default()
+    };
+    let wide = RrfConfig {
+        top_k: 200,
+        ..Default::default()
+    };
+
+    let fused_narrow = rrf_fuse_optional(
         &OptionalChannels {
             vector: Some(&vec),
             bm25: Some(&bm25),
             graph: None,
             keyword: None,
         },
-        &config,
+        &narrow,
+    );
+    let fused_wide = rrf_fuse_optional(
+        &OptionalChannels {
+            vector: Some(&vec),
+            bm25: Some(&bm25),
+            graph: None,
+            keyword: None,
+        },
+        &wide,
     );
 
-    // 惩罚排名 = max(实际结果数 96, top_k 90) + 1 = 97（旧公式为 top_k*2+1）
-    let penalty = penalty_rank(config.top_k, bm25.results.len());
-    assert!((penalty - 97.0).abs() < f64::EPSILON);
-    assert!(
-        1.0 / (60.0 + 60.0) > 1.0 / (60.0 + penalty),
-        "第 60 名的贡献项必须高于缺席惩罚项"
-    );
+    let score_of = |fused: &[FusedResult<String>], id: &str| -> f64 {
+        fused.iter().find(|f| f.doc_id == id).unwrap().rrf_score
+    };
 
-    // 向量独有命中：BM25 缺席项按真实结果数取惩罚排名 97
-    let v = fused
-        .iter()
-        .find(|f| f.doc_id == "v")
-        .expect("向量独有命中应进入 top_k");
-    let expected = 1.0 / 61.0 + 1.0 / (60.0 + penalty);
-    assert!(
-        (v.rrf_score - expected).abs() < 1e-9,
-        "expected {expected:.9}, got {:.9}",
-        v.rrf_score
-    );
+    // 向量独有命中只计向量项；top_k 变大不改变分数
+    let v_narrow = score_of(&fused_narrow, "v");
+    assert!((v_narrow - 1.0 / 61.0).abs() < 1e-9);
+    assert!((score_of(&fused_wide, "v") - v_narrow).abs() < 1e-9);
+
+    // BM25 第 60 名的贡献仍为 1/(k+60)，不因未命中其它通道而被拉低
+    let b60 = score_of(&fused_narrow, "b60");
+    assert!((b60 - 1.0 / 120.0).abs() < 1e-9);
+    assert!((score_of(&fused_wide, "b60") - b60).abs() < 1e-9);
 }

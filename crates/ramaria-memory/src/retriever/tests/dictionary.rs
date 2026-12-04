@@ -18,6 +18,7 @@ fn set_bm25_dictionary_applies_to_indexed_l1() {
     r.set_bm25_dictionary(&["工作压力".to_string()]);
 
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "最近工作压力很大".to_string(),
         keywords: None,

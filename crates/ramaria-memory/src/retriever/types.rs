@@ -141,6 +141,12 @@ pub struct SearchResult {
     pub last_accessed_at: Option<i64>,
     /// 文档标题/摘要（供 RAG 格式化使用）
     pub doc_summary: String,
+    /// 情感显著性（仅 L1 文档有真值；L2 / 图谱为 `None`）。
+    ///
+    /// 用途:
+    /// - 召回装配的时间衰减按该值计算稳定性加成；
+    /// - `None` 时调用方按中性值 0.5 处理。
+    pub salience: Option<f64>,
 }
 
 /// 检索请求参数。
@@ -177,6 +183,8 @@ pub struct L1DocView {
     pub id: uuid::Uuid,
     pub summary: String,
     pub keywords: Option<String>,
+    /// 结构化证据线索（检索索引与注入行使用；旧行/缺失为空）。
+    pub evidence_notes: Vec<ramaria_core::types::EvidenceNote>,
     pub persona_uid: Option<String>,
     /// 入库时间（Unix 毫秒）——索引容量驱逐基准
     pub created_at: i64,

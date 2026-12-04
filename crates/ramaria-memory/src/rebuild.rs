@@ -264,6 +264,7 @@ pub fn l1_list_to_views(l1_list: &[ramaria_core::MemoryL1]) -> Vec<L1DocView> {
     l1_list
         .iter()
         .map(|l1| L1DocView {
+            evidence_notes: l1.evidence_notes.clone().unwrap_or_default(),
             id: l1.id,
             summary: l1.summary.clone(),
             keywords: l1.keywords.clone(),
@@ -318,6 +319,7 @@ mod tests {
 
     fn make_l1(id: Uuid, summary: &str) -> L1DocView {
         L1DocView {
+            evidence_notes: Vec::new(),
             id,
             summary: summary.to_string(),
             keywords: Some("测试,索引".to_string()),

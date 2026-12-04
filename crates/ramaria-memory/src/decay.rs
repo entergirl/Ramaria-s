@@ -2,6 +2,7 @@
 //!
 //! 设计特点:
 //! - 实现 Ebbinghaus 遗忘曲线，R = e^(-t / S_adjusted)
+//! - `enabled = false` 时衰减整体中和：保留率恒为 1.0，供评测做衰减消融
 //! - 支持 salience 对记忆稳定性的加成: S_adjusted = S * (1 + salience * MULTIPLIER)
 //! - 支持近期访问加成 (Access Boost): 近期被检索命中的记录保留率不低于 BOOST_FLOOR
 //! - 支持证据衰减权重: w = e^(-t / S)，用于性格推断中的时间衰减
@@ -15,6 +16,8 @@
 /// - 支持各记忆层级 (L0/L1/L2) 使用不同的稳定性系数。
 ///
 /// 字段约定:
+/// - `enabled`: 是否启用衰减；`false` 时 `calc_decay_r` / `apply_access_boost` /
+///   `calc_retention` 均返回 1.0。
 /// - `stability_s`: 稳定性系数，越大衰减越慢。L0=10, L1=30, L2=60。
 /// - `salience_multiplier`: salience 对稳定性的加成倍率，默认 0.5。
 /// - `access_boost_enabled`: 是否启用近期访问加成，默认 true。
@@ -22,6 +25,8 @@
 /// - `access_boost_floor`: 近期访问的保留率保底值，默认 0.5。
 #[derive(Debug, Clone)]
 pub struct DecayConfig {
+    /// 是否启用衰减（false = 保留率恒为 1.0）
+    pub enabled: bool,
     /// 稳定性系数 S，越大代表衰减越慢
     pub stability_s: f64,
     /// salience 对稳定性的加成倍率 (默认 0.5)
@@ -37,6 +42,7 @@ pub struct DecayConfig {
 impl Default for DecayConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             stability_s: 30.0, // 默认 L1 层参数
             salience_multiplier: 0.5,
             access_boost_enabled: true,
@@ -84,6 +90,7 @@ impl DecayConfig {
             _ => core.s_l1 as f64,
         };
         Self {
+            enabled: core.enabled,
             stability_s,
             salience_multiplier: core.salience_multiplier,
             access_boost_enabled: core.enable_access_boost,
@@ -153,6 +160,9 @@ pub fn calc_decay_weight(created_at_ms: i64, now_ms: i64, stability_s: f64) -> f
 /// 返回:
 /// - 保留率 R ∈ (0.0, 1.0]，四舍五入到 4 位小数。
 pub fn calc_decay_r(created_at_ms: i64, now_ms: i64, salience: f64, config: &DecayConfig) -> f64 {
+    if !config.enabled {
+        return 1.0;
+    }
     let t = days_since(created_at_ms, now_ms);
     if t <= 0.0 {
         return 1.0;
@@ -193,6 +203,9 @@ pub fn apply_access_boost(
     now_ms: i64,
     config: &DecayConfig,
 ) -> f64 {
+    if !config.enabled {
+        return 1.0;
+    }
     if !config.access_boost_enabled {
         return r;
     }
@@ -227,6 +240,9 @@ pub fn calc_retention(
     salience: f64,
     config: &DecayConfig,
 ) -> f64 {
+    if !config.enabled {
+        return 1.0;
+    }
     let r = calc_decay_r(created_at_ms, now_ms, salience, config);
     apply_access_boost(r, last_accessed_at_ms, now_ms, config)
 }
@@ -495,10 +511,42 @@ mod tests {
         }
         // default 值合理
         let cfg = DecayConfig::default();
+        assert!(cfg.enabled, "默认启用衰减");
         assert!(cfg.stability_s > 0.0);
         assert!(cfg.salience_multiplier > 0.0);
         assert!(cfg.access_boost_enabled);
         assert!(cfg.access_boost_days > 0);
         assert!(cfg.access_boost_floor > 0.0 && cfg.access_boost_floor < 1.0);
+    }
+
+    /// 关闭衰减：三条保留率函数恒为 1.0（访问加成也一并中和）。
+    #[test]
+    fn disabled_decay_returns_one() {
+        let now = 1_000_000_000_000;
+        let config = DecayConfig {
+            enabled: false,
+            ..DecayConfig::l1()
+        };
+        let created = days_ago_ms(now, 365);
+        let last_accessed = Some(days_ago_ms(now, 1));
+
+        assert_eq!(calc_decay_r(created, now, 0.0, &config), 1.0);
+        assert_eq!(apply_access_boost(0.01, last_accessed, now, &config), 1.0);
+        assert_eq!(
+            calc_retention(created, last_accessed, now, 0.0, &config),
+            1.0
+        );
+    }
+
+    /// core 配置的 enabled 开关透传到记忆层配置。
+    #[test]
+    fn from_core_maps_enabled_switch() {
+        let core = ramaria_core::config::DecayConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(!DecayConfig::from_core(&core, "l1").enabled);
+        let core = ramaria_core::config::DecayConfig::default();
+        assert!(DecayConfig::from_core(&core, "l2").enabled);
     }
 }

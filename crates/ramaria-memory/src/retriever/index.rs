@@ -31,12 +31,14 @@ impl Retriever {
     /// - 向量由调用方在 embedding 可用时通过 [`index_l1_with_vector`] 写入，
     ///   使 L1 文档真实进入向量索引（此前仅 rebuild 全量路径写入）。
     pub fn index_l1(&mut self, doc: &L1DocView) {
-        // BM25 索引：经实例分词器（默认纯 bigram；注入词典后为词典增强口径）
+        // BM25 索引：摘要 + 关键词 + 证据（证据文本与可选 who/time 一并进入索引文档）
         if self.config.enable_bm25 {
-            self.bm25_index.add_tokenized(
-                DocId::L1(doc.id),
-                &[&doc.summary, doc.keywords.as_deref().unwrap_or("")],
-            );
+            let evidence = evidence_index_text(&doc.evidence_notes);
+            let mut fields: Vec<&str> = vec![&doc.summary, doc.keywords.as_deref().unwrap_or("")];
+            if !evidence.is_empty() {
+                fields.push(&evidence);
+            }
+            self.bm25_index.add_tokenized(DocId::L1(doc.id), &fields);
         }
 
         self.l1_docs.insert(doc.id, doc.clone());
@@ -83,6 +85,7 @@ impl Retriever {
     /// - 本方法只写 BM25 与内存文档映射；向量写入需调用方提供 embedding，请用 [`index_l1_with_vector`]。
     pub fn index_l1_record(&mut self, record: &MemoryL1) -> RamariaResult<()> {
         let doc = L1DocView {
+            evidence_notes: Vec::new(),
             id: record.id,
             summary: record.summary.clone(),
             keywords: record.keywords.clone(),
@@ -268,4 +271,26 @@ impl Retriever {
             self.index_l2(doc);
         }
     }
+}
+
+/// 证据线索的索引文本：每条取 `text`，`who` / `time` 存在时按顺序拼接。
+///
+/// 返回空串表示无可用证据（不改变索引文档的既有字段集合）。
+fn evidence_index_text(notes: &[ramaria_core::types::EvidenceNote]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(notes.len());
+    for note in notes {
+        let mut segment = note.text.trim().to_string();
+        for slot in [note.who.as_deref(), note.time.as_deref()] {
+            if let Some(value) = slot.map(str::trim).filter(|value| !value.is_empty()) {
+                if !segment.is_empty() {
+                    segment.push(' ');
+                }
+                segment.push_str(value);
+            }
+        }
+        if !segment.is_empty() {
+            parts.push(segment);
+        }
+    }
+    parts.join(" ")
 }

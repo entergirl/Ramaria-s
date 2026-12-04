@@ -9,7 +9,7 @@
 //!
 //! 融合口径:
 //! - 四通道（向量 / BM25 / 图谱 / 关键词镜像）统一经 `rrf_fuse_optional` 融合；
-//!   通道缺席（未启用 / 无结果 / 未注入）不产生贡献项，权重按通道身份取值。
+//!   通道缺席（未启用 / 无结果 / 未注入）与文档未命中均记 0 贡献，权重按通道身份取值。
 //! - 关键词命中以 `(label, score)` 纯数据形式注入：label 复用向量通道
 //!   `L1:{uuid}` / `L2:{id}` 格式，经既有 `parse_doc_label` 解析，无句柄泄漏。
 
@@ -28,8 +28,10 @@ use ramaria_core::keyword::KeywordToken;
 
 use super::Retriever;
 use super::helpers::{
-    count_keyword_matches, label_time_ms, parse_doc_label, parse_graph_label, resolve_bm25_doc,
+    count_keyword_matches, label_persona_uid, label_time_ms, parse_doc_label, parse_graph_label,
+    resolve_bm25_doc,
 };
+use super::quota::persona_amplified_max_entities;
 use super::types::{L1DocView, SearchRequest, SearchResult};
 
 /// 向量检索失败告警节流窗口（按累计次数）：首次失败立即告警，其后每 100 次告警一次。
@@ -74,8 +76,9 @@ impl Retriever {
     /// 流程:
     /// 1. 各通道独立检索（BM25/向量/图谱 + 可选注入的关键词镜像命中）
     /// 2. 各通道结果转为统一的 ChannelResult<String>（label 作为 key）
-    /// 3. RRF 统一融合（通道可选、按通道身份取权重、缺席不产生贡献项）
-    /// 4. 融合截断后解析 label 为 SearchResult（文档已被移除则跳过）
+    /// 3. 融合前逐通道做 persona 预过滤（目标人格外的候选在通道内剔除）
+    /// 4. RRF 统一融合（通道可选、按通道身份取权重、缺席不产生贡献项）
+    /// 5. 融合截断后解析 label 为 SearchResult（文档已被移除则跳过）
     ///
     /// 参数:
     /// - `request`: 检索请求
@@ -172,6 +175,14 @@ impl Retriever {
         mut trace: Option<&mut RetrievalTrace>,
         as_of_ms: Option<i64>,
     ) -> Vec<SearchResult> {
+        // 目标人格存在时按索引内活跃人格数放大候选：其他 persona 的候选可能占满
+        // 通道名额，放大后目标人格才有机会进入融合前候选池。
+        let active_personas = if request.persona_uid.is_some() {
+            self.active_persona_count()
+        } else {
+            1
+        };
+
         // ---- BM25 通道 ----
         // 只取融合所需的候选量：按 request.top_k 的固定倍数超取（下限 64），
         // 避免对全库命中逐条构造 label 与解析文档；label 解析延后到融合截断之后。
@@ -239,9 +250,13 @@ impl Retriever {
 
         // ---- 图谱通道 ----
         let mut graph_channel: Option<ChannelResult<String>> = if self.config.enable_graph {
-            let graph_hits = self
-                .graph_retriever
-                .search(&request.query, &self.config.graph);
+            // 多人格时放大实体上限（单人格保持基准值），避免目标人格实体在截断处丢失。
+            let mut graph_config = self.config.graph.clone();
+            if request.persona_uid.is_some() && active_personas > 1 {
+                graph_config.max_entities =
+                    persona_amplified_max_entities(graph_config.max_entities, active_personas);
+            }
+            let graph_hits = self.graph_retriever.search(&request.query, &graph_config);
             let results = graph_hits_to_rrf_pairs(&graph_hits);
             if results.is_empty() {
                 None
@@ -302,9 +317,53 @@ impl Retriever {
                     });
                     result.results.is_empty()
                 };
-                // 被过滤空的通道按缺席处理：融合只对"参与的通道"计权，空结果若留在
-                // Some 分支会给所有候选加同一份惩罚项，改变衰减后的相对次序。
+                // 被过滤空的通道归一为缺席（None）：空结果留在 Some 分支没有意义，
+                // 轨迹按缺席记 active=false，融合口径与通道关闭一致。
                 if emptied {
+                    *channel = None;
+                }
+            }
+        }
+
+        // ---- persona 预过滤（融合前逐通道隔离） ----
+        // 必须在融合前完成：其他人格的候选会先占通道名次与融合截断名额，把目标人格
+        // 挤出结果。过滤后空通道归一为缺席（None），与未来过滤同一口径。
+        // 轨迹只记每个通道前 `request.top_k` 名内的不匹配候选，避免深位候选刷屏。
+        let mut persona_drops: Vec<DroppedTrace> = Vec::new();
+        if let Some(target) = request.persona_uid.as_deref() {
+            let collect_drops = trace.is_some();
+            for channel in [
+                &mut vector_channel,
+                &mut bm25_channel,
+                &mut graph_channel,
+                &mut keyword_channel,
+            ] {
+                let Some(result) = channel.as_mut() else {
+                    continue;
+                };
+                let mut kept = Vec::with_capacity(result.results.len());
+                for (rank, (label, score)) in
+                    std::mem::take(&mut result.results).into_iter().enumerate()
+                {
+                    let persona = label_persona_uid(&label, &self.l1_docs, &self.l2_docs);
+                    let mismatch = persona.as_deref().is_some_and(|uid| uid != target);
+                    if !mismatch {
+                        kept.push((label, score));
+                        continue;
+                    }
+                    if collect_drops && rank < request.top_k {
+                        match persona_drops.iter_mut().find(|d| d.id == label) {
+                            Some(existing) => existing.score = existing.score.max(score),
+                            None => persona_drops.push(DroppedTrace {
+                                id: label.clone(),
+                                reason: DropReason::PersonaMismatch,
+                                score,
+                            }),
+                        }
+                    }
+                }
+                result.results = kept;
+                if result.results.is_empty() {
                     *channel = None;
                 }
             }
@@ -321,7 +380,8 @@ impl Retriever {
         }
 
         // ---- RRF 融合 ----
-        // 通道缺席不产生惩罚项；权重按通道身份取值（修复"向量缺席时图谱按 bm25_weight 计权"）。
+        // 通道缺席与文档未命中都不产生贡献项；权重按通道身份取值
+        // （修复"向量缺席时图谱按 bm25_weight 计权"）。
         // 融合阶段即按本次请求的 top_k 截断：否则 RrfConfig 的默认 top_k（5）会把
         // 召回层解析出的条数配额（L1 + L2）静默截断。
         let mut rrf_config = self.config.rrf.clone();
@@ -391,6 +451,7 @@ impl Retriever {
                 }
             }
             t.dropped = future_drops;
+            t.dropped.extend(persona_drops);
             t.dropped.extend(cut);
         }
 
@@ -440,22 +501,23 @@ impl Retriever {
                 }
             }
 
-            // persona_uid 过滤
-            let persona_mismatch = request
-                .persona_uid
-                .as_ref()
-                .zip(persona_uid.as_ref())
-                .is_some_and(|(target_uid, puid)| puid != target_uid);
-            if persona_mismatch {
-                if let Some(t) = trace.as_deref_mut() {
-                    t.dropped.push(DroppedTrace {
-                        id: f.doc_id.clone(),
-                        reason: DropReason::PersonaMismatch,
-                        score: f.rrf_score,
-                    });
-                }
-                continue;
-            }
+            // persona 已在融合前逐通道隔离；此处只做防御断言，不再丢弃目标人格候选。
+            // 跨人格残留属于检索器内部错误（通道未按 label 解析出人格），不作为运行时过滤。
+            debug_assert!(
+                request
+                    .persona_uid
+                    .as_ref()
+                    .zip(persona_uid.as_ref())
+                    .is_none_or(|(target_uid, puid)| puid == target_uid),
+                "persona 预过滤后不应残留跨人格候选: {}",
+                f.doc_id
+            );
+
+            // salience 只对 L1 有真值；L2 / 图谱按中性值处理。
+            let salience = match &doc_id {
+                DocId::L1(id) => self.l1_docs.get(id).map(|doc| doc.salience),
+                _ => None,
+            };
 
             results.push(SearchResult {
                 doc_id,
@@ -469,6 +531,7 @@ impl Retriever {
                 created_at,
                 last_accessed_at,
                 doc_summary: summary,
+                salience,
             });
         }
 
@@ -550,6 +613,7 @@ impl Retriever {
                         created_at: doc.occurred_at,
                         last_accessed_at: doc.last_accessed_at,
                         doc_summary: doc.summary.clone(),
+                        salience: Some(doc.salience),
                     },
                 ));
             }
@@ -577,6 +641,7 @@ impl Retriever {
                         created_at: doc.start,
                         last_accessed_at: None, // L2 事件暂不追踪访问时间
                         doc_summary: format!("{} — {}", doc.title, doc.summary),
+                        salience: None,
                     },
                 ));
             }

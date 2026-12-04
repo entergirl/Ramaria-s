@@ -147,6 +147,8 @@ rag_include_graph_entities = true
 # S_adjusted = S × (1 + salience × multiplier)
 
 [decay]
+# 是否启用 Ebbinghaus 时间衰减（false = 保留率恒为 1.0，供评测消融）
+enabled = true
 # L0 稳定性系数（细节信息衰减最快）
 s_l0 = 10
 # L1 稳定性系数

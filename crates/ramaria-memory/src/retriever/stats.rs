@@ -5,7 +5,10 @@
 //! - 口径与配额估算对齐：L2 计入标题与摘要间的分隔开销，utt 按块原文计
 //! - utt 块体积大，只取固定数量的样本求均值，避免每次召回全量扫描
 //! - 空通道返回 `None`，由调用方按历史值回退
+//! - 活跃人格数只做去重计数：L1+L2 的 persona_uid 并集，无归属不计
 //! - 纯函数式计算，结果只依赖当前索引内容
+
+use std::collections::HashSet;
 
 use super::Retriever;
 use super::types::CandidateStats;
@@ -53,6 +56,29 @@ impl Retriever {
             .map(|doc| doc.block_text.chars().count());
         average_chars(chars)
     }
+
+    /// 统计索引内活跃人格数（persona 预过滤的放大系数）。
+    ///
+    /// 口径:
+    /// - 取 L1 与 L2 文档视图 `persona_uid` 的并集去重数；
+    /// - `None` 与空字符串视为无归属，不计入；
+    /// - 并集为空（空索引 / 全部无归属）时返回 1，调用方按单人格处理，
+    ///   避免候选量被放大到 0。
+    pub fn active_persona_count(&self) -> usize {
+        let mut personas: HashSet<&str> = HashSet::new();
+        for doc in self.l1_docs.values() {
+            if let Some(uid) = doc.persona_uid.as_deref().filter(|uid| !uid.is_empty()) {
+                personas.insert(uid);
+            }
+        }
+        for doc in self.l2_docs.values() {
+            let uid = doc.persona_uid.as_str();
+            if !uid.is_empty() {
+                personas.insert(uid);
+            }
+        }
+        personas.len().max(1)
+    }
 }
 
 /// 求一组字符数的平均值（空集返回 `None`）。
@@ -78,6 +104,7 @@ mod tests {
 
     fn l1(summary: &str) -> L1DocView {
         L1DocView {
+            evidence_notes: Vec::new(),
             id: Uuid::new_v4(),
             summary: summary.to_string(),
             keywords: None,
@@ -157,5 +184,35 @@ mod tests {
         let stats = retriever.candidate_stats();
         // 取样按 id 升序取前 64 条：id=1 的 1 字块 + 63 条 4 字块
         assert_eq!(stats.utt_avg_chars, Some((1.0 + 4.0 * 63.0) / 64.0));
+    }
+
+    /// 空索引按单人格处理（放大系数的下限）。
+    #[test]
+    fn active_persona_count_empty_index_is_one() {
+        assert_eq!(Retriever::new().active_persona_count(), 1);
+    }
+
+    /// 活跃人格数取 L1+L2 的并集：重复只计一次，无归属不计。
+    #[test]
+    fn active_persona_count_dedupes_l1_and_l2_ignoring_unowned() {
+        let mut retriever = Retriever::new();
+        retriever.index_l1(&l1("同一人格"));
+        retriever.index_l2(&l2(1, "同一人格", "事件"));
+        retriever.index_l1(&l1("第二个人格"));
+        // 无归属 L1（None）不参与计数
+        let mut unowned = l1("无归属");
+        unowned.persona_uid = None;
+        retriever.index_l1(&unowned);
+
+        assert_eq!(
+            retriever.active_persona_count(),
+            1,
+            "L1/L2 的 char-0001 去重后仍为 1 个活跃人格"
+        );
+
+        let mut second = l2(2, "第二个人格", "事件");
+        second.persona_uid = "char-0002".to_string();
+        retriever.index_l2(&second);
+        assert_eq!(retriever.active_persona_count(), 2);
     }
 }

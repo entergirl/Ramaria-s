@@ -51,11 +51,16 @@ fn selected_units_split_between_memory_context_and_prompt() {
 
     let memory = built.memory_context.expect("召回单元应进入 memory_context");
     assert!(memory.starts_with("[相关记忆]"), "召回文本带段落标题");
+    // 层内归一后 L1/L2 各自取本层最大分，跨层顺序不再固定为 L2 优先；
+    // 本用例只断言两类召回单元都进入 memory_context。
     assert!(
-        memory.contains("1. (L2) 完成了迁移项目"),
-        "L2 优先: {memory}"
+        memory.contains("(L2) 完成了迁移项目"),
+        "L2 事件进入召回通道: {memory}"
     );
-    assert!(memory.contains("2. (L1) 聊过周末计划"), "L1 次之: {memory}");
+    assert!(
+        memory.contains("(L1) 聊过周末计划"),
+        "L1 摘要进入召回通道: {memory}"
+    );
 
     assert!(
         built.system_prompt.contains("## 近期对话脉络"),

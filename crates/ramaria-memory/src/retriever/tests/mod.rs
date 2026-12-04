@@ -10,6 +10,7 @@ fn make_test_retriever() -> Retriever {
 
     // 添加 L1 文档
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户今天学习了Rust编程语言的基础语法".to_string(),
         keywords: Some("学习,Rust,编程".to_string()),
@@ -21,6 +22,7 @@ fn make_test_retriever() -> Retriever {
     });
 
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户和朋友去吃了火锅，很开心".to_string(),
         keywords: Some("社交,火锅,开心".to_string()),
@@ -54,6 +56,7 @@ fn make_test_retriever() -> Retriever {
 /// 构造仅含指定 L1 文档视图的最小夹具（父模块私有，供后代测试子模块共享）。
 fn l1_view_doc(id: uuid::Uuid, summary: &str, created_at: i64) -> L1DocView {
     L1DocView {
+        evidence_notes: Vec::new(),
         id,
         summary: summary.to_string(),
         keywords: None,

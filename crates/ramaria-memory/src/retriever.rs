@@ -33,7 +33,10 @@ mod stats;
 mod types;
 mod utt;
 
-pub use quota::resolve_recall_quotas;
+pub use quota::{
+    PERSONA_CANDIDATE_CAP, persona_amplified_max_entities, persona_amplified_top_k,
+    resolve_recall_quotas,
+};
 pub use types::{
     CandidateStats, L1DocView, L2DocView, RetrieverConfig, SearchRequest, SearchResult, UttDocView,
     UttHit,

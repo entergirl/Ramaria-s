@@ -38,6 +38,7 @@ fn search_substring_top_k() {
     let mut r = make_test_retriever();
     for i in 0..5 {
         r.index_l1(&L1DocView {
+            evidence_notes: Vec::new(),
             id: uuid::Uuid::new_v4(),
             summary: format!("文档{} Rust相关", i),
             keywords: Some("Rust".to_string()),
@@ -60,6 +61,7 @@ fn search_narrative_ranks_relevant_over_recent() {
     let now = 1_700_000_000_000i64;
     // 相关但更旧（3 天前）
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户讨论了Rust异步编程".to_string(),
         keywords: Some("Rust,编程".to_string()),
@@ -71,6 +73,7 @@ fn search_narrative_ranks_relevant_over_recent() {
     });
     // 无关但更新（1 天前）
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户和朋友去吃了火锅".to_string(),
         keywords: Some("社交,火锅".to_string()),
@@ -135,6 +138,7 @@ fn search_narrative_decay_ranks_by_occurred_at() {
     let now = 1_700_000_000_000i64;
     // A：相关，发生旧（30 天前），登记新（1 天前）——对抗数据
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户讨论了Rust异步编程的实践".to_string(),
         keywords: Some("Rust,编程".to_string()),
@@ -146,6 +150,7 @@ fn search_narrative_decay_ranks_by_occurred_at() {
     });
     // B：同等相关，发生新（1 天前），登记旧（30 天前）
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户讨论了Rust异步编程的实践".to_string(),
         keywords: Some("Rust,编程".to_string()),
@@ -179,6 +184,7 @@ fn search_narrative_fallback_sorts_by_occurred_at() {
     let now = 1_700_000_000_000i64;
     // A：发生早（10 天前），登记新（1 天前）
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户去看了电影".to_string(),
         keywords: Some("电影".to_string()),
@@ -190,6 +196,7 @@ fn search_narrative_fallback_sorts_by_occurred_at() {
     });
     // B：发生新（1 天前），登记早（10 天前）
     r.index_l1(&L1DocView {
+        evidence_notes: Vec::new(),
         id: uuid::Uuid::new_v4(),
         summary: "用户和朋友去吃了火锅".to_string(),
         keywords: Some("火锅".to_string()),

@@ -188,6 +188,8 @@ impl Default for RetrievalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DecayConfig {
+    /// 是否启用 Ebbinghaus 衰减（关闭时保留率恒为 1.0）
+    pub enabled: bool,
     /// L0 稳定性系数（细节信息衰减最快）
     pub s_l0: u32,
     /// L1 稳定性系数
@@ -213,6 +215,7 @@ impl Default for DecayConfig {
     /// - 启用最近访问加成和 salience 修正。
     fn default() -> Self {
         Self {
+            enabled: true,
             s_l0: 10,
             s_l1: 30,
             s_l2: 60,

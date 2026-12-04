@@ -46,18 +46,54 @@ fn orders_by_normalized_gain_per_char() {
     assert_eq!(selected_ids(&selection), vec!["L1:a", "L1:c", "L1:b"]);
 }
 
-/// 分类归一：脉络原始分远大于召回分，归一后同长度同分并列 → 按 L2 > L1 > 脉络决胜。
+/// 层内归一：L1 / L2 / 脉络各自除以本层最大分后同长度同分并列 → 按 L2 > L1 > 脉络决胜。
+///
+/// 旧：单层共用分母（L1+L2 取同一召回最大值）时，L1 的 0.1 会被 L2 的 100 压到 0.001，
+/// 排序为 L2、脉络、L1；新：层内归一后 L1 取本层最大值得 1.0，排序为 L2、L1、脉络。
 #[test]
 fn normalizes_within_class_before_ranking() {
     let units = vec![
         unit(MemoryUnitKind::L1Summary, "L1:a", "abcd", 0.1),
-        unit(MemoryUnitKind::L2Event, "L2:1", "abcd", 0.1),
-        unit(MemoryUnitKind::RecentNarrative, "L1:c", "abcd", 100.0),
+        unit(MemoryUnitKind::L2Event, "L2:1", "abcd", 100.0),
+        unit(MemoryUnitKind::RecentNarrative, "L1:c", "abcd", 1.0),
     ];
 
     let selection = select_memory_units(&units, 1000);
 
     assert_eq!(selected_ids(&selection), vec!["L2:1", "L1:a", "L1:c"]);
+}
+
+/// 归因指标：层内归一让同一批候选中的 L1 入选条数上升。
+///
+/// 旧：单层共用分母时 L1（0.1）远低于 L2 分母（100），2 条预算入选 L2 + 脉络，L1 = 0；
+/// 新：层内归一后 L1 归一分为 1.0，2 条预算入选 L2 + L1，L1 = 1。
+#[test]
+fn layer_normalization_can_raise_selected_l1_count() {
+    let units = vec![
+        unit(MemoryUnitKind::L1Summary, "L1:a", "abcd", 0.1),
+        unit(MemoryUnitKind::L2Event, "L2:1", "abcd", 100.0),
+        unit(MemoryUnitKind::RecentNarrative, "L1:c", "abcd", 1.0),
+    ];
+
+    // 每条正文 4 字 + 4 字符渲染开销 = 8；预算 16 恰好容纳 2 条。
+    let legacy = select_memory_units_shared_recall(&units, 16);
+    let current = select_memory_units(&units, 16);
+
+    let legacy_l1 = legacy
+        .units
+        .iter()
+        .filter(|unit| unit.kind == MemoryUnitKind::L1Summary)
+        .count();
+    let current_l1 = current
+        .units
+        .iter()
+        .filter(|unit| unit.kind == MemoryUnitKind::L1Summary)
+        .count();
+
+    assert_eq!(legacy_l1, 0, "旧共用分母：L1 被 L2 分母压低，不入前 2");
+    assert_eq!(current_l1, 1, "层内归一：L1 进入前 2");
+    assert!(current_l1 > legacy_l1, "归因指标应显示 L1 入选条数可能上升");
+    assert_eq!(selected_ids(&current), vec!["L2:1", "L1:a"]);
 }
 
 /// 同分同长度按 `created_at` 降序、`id` 升序决胜。
@@ -190,7 +226,7 @@ fn empty_text_units_are_skipped() {
 // L1 原文片段
 // =========================================================
 
-/// 片段与召回类同组归一：同分同长度时按 L2 > L1 摘要 > 片段决胜。
+/// 片段与 L1 摘要同组归一（共用 L1 分母）：同分同长度时按 L2 > L1 摘要 > 片段决胜。
 #[test]
 fn excerpt_ranks_with_recall_class() {
     let units = vec![
@@ -251,4 +287,43 @@ fn from_recall_hit_with_l1_renders_period_and_entities() {
     let without_l1 =
         MemoryUnit::from_recall_hit(&hit("l1", "L1:a", "聊到加班"), 120).expect("L1 应映射");
     assert_eq!(without_l1.text, "(L1) 聊到加班 [score=0.50]");
+}
+
+// =========================================================
+// L2 溯源片段（011）
+// =========================================================
+
+/// L2 片段与 L1 片段同属原文类：同分同长度时按 L2 事件 > L1 摘要 > L1 片段 > L2 片段决胜。
+#[test]
+fn l2_excerpt_flags_and_priority() {
+    assert!(MemoryUnitKind::L2Excerpt.is_excerpt());
+    assert!(!MemoryUnitKind::L2Excerpt.is_recall());
+
+    let units = vec![
+        unit(MemoryUnitKind::L2Excerpt, "L2:1#excerpt:l1", "abcd", 1.0),
+        unit(MemoryUnitKind::L2Event, "L2:1", "abcd", 1.0),
+        unit(MemoryUnitKind::L1Summary, "L1:a", "abcd", 1.0),
+        unit(MemoryUnitKind::L1Excerpt, "L1:a#excerpt", "abcd", 1.0),
+    ];
+    let selection = select_memory_units(&units, 1000);
+    assert_eq!(
+        selected_ids(&selection),
+        vec!["L2:1", "L1:a", "L1:a#excerpt", "L2:1#excerpt:l1"]
+    );
+}
+
+/// L2 片段超预算时整块跳过，不截半。
+#[test]
+fn oversized_l2_excerpt_is_skipped_intact() {
+    let big = "片".repeat(40);
+    let units = vec![
+        unit(MemoryUnitKind::L2Excerpt, "L2:1#excerpt:l1", &big, 1.0),
+        unit(MemoryUnitKind::L1Summary, "L1:a", "abcd", 0.5),
+    ];
+    let selection = select_memory_units(&units, 16);
+    assert_eq!(selected_ids(&selection), vec!["L1:a"]);
+    assert!(
+        selection.units.iter().all(|unit| unit.text != big),
+        "超预算片段不应以任何截断形式入选"
+    );
 }

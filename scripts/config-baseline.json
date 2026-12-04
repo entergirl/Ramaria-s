@@ -72,6 +72,7 @@
     "retrieval.rag_share_threshold_char",
     "retrieval.rag_share_threshold_rama",
     "retrieval.rag_include_graph_entities",
+    "decay.enabled",
     "decay.s_l0",
     "decay.s_l1",
     "decay.s_l2",

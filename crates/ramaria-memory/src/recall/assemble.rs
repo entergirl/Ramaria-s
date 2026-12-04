@@ -1,7 +1,8 @@
 //! crates/ramaria-memory/src/recall/assemble.rs - 召回装配实现（在线管线与服务层同源）
 //!
 //! 设计特点:
-//! - 单份实现：检索 → 子层过滤 → 衰减重排 → Persona-Aware 过滤 → 段落与 utt 渲染
+//! - 单份实现：检索（通道内 persona 隔离）→ 子层过滤 → 衰减重排 → share 阈值过滤
+//!   → 段落与 utt 渲染
 //! - 锁纪律：std 读锁只覆盖同步内存检索；embedding 生成与 touch_l1 在锁外 await，
 //!   touch 可按装配选项关闭（评测口径）
 //! - 静默降级：嵌入 / 镜像 / 索引任一缺席都返回结构完整的空输出
@@ -19,10 +20,11 @@ use crate::decay::{DecayConfig, calc_retention};
 use crate::keyword::CompositeIndex;
 use crate::keyword::service::{KeywordPoolSnapshot, query_text_labels};
 use crate::rag::{RagConfig, apply_layer_quotas, filter_by_persona, format_context_text};
-use crate::retriever::{SearchRequest, SearchResult, UttHit};
+use crate::retriever::{SearchRequest, SearchResult, UttHit, persona_amplified_top_k};
 use crate::token_budget::estimate_tokens;
 use crate::trace::{
-    BudgetTrace, ChannelCandidate, DropReason, DroppedTrace, RetrievalTrace, UttTrace,
+    BudgetTrace, ChannelCandidate, DropReason, DroppedTrace, FusedEntryTrace, RetrievalTrace,
+    UttTrace,
 };
 use crate::utils::EMBED_CALL_TIMEOUT;
 
@@ -61,8 +63,8 @@ pub async fn assemble_recall<R: RetrieverSource + ?Sized, K: KeywordMirrorSource
 /// 4. 多通道检索（读锁内同步）：BM25 + 向量 + 图谱 + 关键词镜像，RRF 融合；
 /// 5. 记忆子层过滤：按 `memory_layers` 剔除未请求的 L1 / L2 文档（图谱实体跟随 `l2`；两层全开 = 无操作）；
 /// 6. 时间衰减（含访问加成）→ 按 `options.touch` 决定是否 touch_l1 刷新访问时间 → 按衰减后分数重排；
-/// 7. Persona-Aware 过滤（阈值取显式载体 `persona_kind`）→ 分层条数配额
-///    （L1 / L2 各自上限，图谱放行）→ 段落渲染（`[相关记忆]`）→ 覆盖集合记录；
+/// 7. share 阈值过滤（阈值取显式载体 `persona_kind`；人格隔离已在通道内完成）
+///    → 分层条数配额（L1 / L2 各自上限，图谱放行）→ 段落渲染（`[相关记忆]`）→ 覆盖集合记录；
 /// 8. utt 原文检索与预算渲染（白名单内且闸门开启）。
 ///
 /// 参数:
@@ -161,15 +163,23 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
     // ---- 2.2 条数配额（服务层按预算估算；直接调用时 0 回退历史值） ----
     // 融合取两层配额之和，避免只取 L1 配额把 L2 候选挤掉；
     // 只开单层时取该层配额，保证候选量与最终注入量匹配。
+    // persona 预过滤在通道内完成：目标人格存在时按索引内活跃人格数放大候选量
+    //（硬上限 20），使目标人格候选不被其他人格挤占；无目标人格时按单人格处理。
+    let active_personas = if input.persona_uid.is_some() {
+        input.retriever.active_persona_count()
+    } else {
+        1
+    };
     let l1_k = nonzero_top_k(input.retrieval.l1_retrieve_top_k as usize, 4);
     let l2_k = nonzero_top_k(input.retrieval.l2_retrieve_top_k as usize, 2);
-    let search_top_k = match (input.memory_layers.l1, input.memory_layers.l2) {
+    let base_search_top_k = match (input.memory_layers.l1, input.memory_layers.l2) {
         (true, true) => l1_k + l2_k,
         (true, false) => l1_k,
         (false, true) => l2_k,
         (false, false) => 0,
     }
     .max(1);
+    let search_top_k = persona_amplified_top_k(base_search_top_k, active_personas);
     let utt_top_k = nonzero_top_k(input.utt.retrieve_top_k as usize, 3);
 
     // ---- 3. 关键词镜像通道预取（混合检索第四通道） ----
@@ -335,8 +345,8 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
                 &decay_config_l1
             };
 
-            // salience: SearchResult 不携带此字段，使用中性值 0.5
-            let salience = 0.5;
+            // salience: L1 取文档真值；L2 / 图谱无该字段，按中性值 0.5 处理。
+            let salience = r.salience.unwrap_or(0.5);
             // calc_retention = calc_decay_r + apply_access_boost：
             // 近期被访问的 L1（last_accessed_at 已由 touch 刷新）保留率保底，
             // 使"刚聊过的话题"在衰减排序中更易召回。
@@ -397,20 +407,39 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
             }
         }
 
-        // 重新按衰减后 rrf_score 降序排序
-        results.sort_by(|a, b| {
-            b.rrf_score
-                .partial_cmp(&a.rrf_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // 轨迹：融合条目按同一比较器重排，使顺序与衰减排序后的结果一致（稳定排序）。
-        if let Some(t) = trace.as_deref_mut() {
-            t.retrieval.fused.sort_by(|a, b| {
-                b.decayed_score
-                    .partial_cmp(&a.decayed_score)
+        // 重新按「衰减后分 / 本层最大衰减后分」排序（层内归一；L2 与图谱同组）。
+        // 归因指标：记录归一前后 hits 窗口内的 L1 条数（前 = 纯衰减分序）。
+        let hit_window = rag_config.max_memories;
+        let l1_before = if hit_window == 0 {
+            0
+        } else {
+            let mut plain: Vec<&SearchResult> = results.iter().collect();
+            plain.sort_by(|a, b| {
+                b.rrf_score
+                    .partial_cmp(&a.rrf_score)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            plain
+                .iter()
+                .take(hit_window)
+                .filter(|r| r.layer == "l1")
+                .count()
+        };
+        sort_results_by_layer_normalized(&mut results);
+        let l1_after = results
+            .iter()
+            .take(hit_window)
+            .filter(|r| r.layer == "l1")
+            .count();
+        tracing::debug!(
+            l1_before,
+            l1_after,
+            "层内归一对 hits 中 L1 条数的影响（前 = 纯衰减分序，后 = 层内归一序）"
+        );
+
+        // 轨迹：融合条目按同一归一化键重排，使顺序与结果一致（稳定排序，分数不变）。
+        if let Some(t) = trace.as_deref_mut() {
+            sort_fused_by_layer_normalized(&mut t.retrieval.fused);
         }
 
         // ---- 5.2 通道命中计数（诊断；基于融合后结果） ----
@@ -422,8 +451,9 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
         };
         output.fused_count = results.len();
 
-        // ---- 5.3 Persona-Aware 过滤 + 分层配额 + 段落渲染 ----
-        // 阈值按显式载体 `persona_kind` 选取；未知类型（None）保守按最严（char 阈值）。
+        // ---- 5.3 share 阈值过滤 + 分层配额 + 段落渲染 ----
+        // 人格隔离在检索通道内完成；此处只按 share 阈值过滤（阈值取显式载体 `persona_kind`，
+        // 未知类型 None 保守按最严的 char 阈值）。
         let persona_kind = input.persona_kind.unwrap_or(PersonaKind::Char);
         let persona_filtered = filter_by_persona(&results, persona_kind, &rag_config);
 
@@ -478,7 +508,7 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
         }
 
         if filtered.is_empty() {
-            tracing::debug!("Persona-Aware 过滤后无结果");
+            tracing::debug!("share 阈值过滤后无结果");
         } else {
             let context = format_context_text(&filtered, &rag_config);
 
@@ -583,6 +613,56 @@ pub async fn assemble_recall_with<R: RetrieverSource + ?Sized, K: KeywordMirrorS
 // =========================================================
 // 辅助
 // =========================================================
+
+/// 按「衰减后分 / 本层最大衰减后分」降序排序（层内归一）。
+///
+/// 口径:
+/// - `l1` 取 L1 组内最大衰减后分；`l2` 与图谱实体同组，取非 L1 组内最大值；
+/// - 只改变排序键，`rrf_score` 仍为衰减后原值（展示与轨迹分数不受影响）；
+/// - 稳定排序：归一后同值保持排序前的相对顺序。
+pub(super) fn sort_results_by_layer_normalized(results: &mut [SearchResult]) {
+    let (max_l1, max_l2) = layer_maxima(results.iter().map(|r| (r.layer.as_str(), r.rrf_score)));
+    results.sort_by(|a, b| {
+        let left = normalized_layer_score(a.layer.as_str(), a.rrf_score, max_l1, max_l2);
+        let right = normalized_layer_score(b.layer.as_str(), b.rrf_score, max_l1, max_l2);
+        right
+            .partial_cmp(&left)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+/// 轨迹融合条目按同一层内归一键重排（分数不回填、不改动）。
+fn sort_fused_by_layer_normalized(entries: &mut [FusedEntryTrace]) {
+    let (max_l1, max_l2) =
+        layer_maxima(entries.iter().map(|e| (e.layer.as_str(), e.decayed_score)));
+    entries.sort_by(|a, b| {
+        let left = normalized_layer_score(a.layer.as_str(), a.decayed_score, max_l1, max_l2);
+        let right = normalized_layer_score(b.layer.as_str(), b.decayed_score, max_l1, max_l2);
+        right
+            .partial_cmp(&left)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+/// 统计 L1 与「L2 + 图谱」两组各自的最大分。
+fn layer_maxima<'a>(scores: impl Iterator<Item = (&'a str, f64)>) -> (f64, f64) {
+    let mut max_l1 = 0.0_f64;
+    let mut max_l2 = 0.0_f64;
+    for (layer, score) in scores {
+        if layer == "l1" {
+            max_l1 = max_l1.max(score);
+        } else {
+            max_l2 = max_l2.max(score);
+        }
+    }
+    (max_l1, max_l2)
+}
+
+/// 层内归一后的排序键（组内最大分 <= 0 时记 0）。
+fn normalized_layer_score(layer: &str, score: f64, max_l1: f64, max_l2: f64) -> f64 {
+    let max = if layer == "l1" { max_l1 } else { max_l2 };
+    if max > 0.0 { score / max } else { 0.0 }
+}
 
 /// 条数配额取值：配置为 0（未经服务层估算）时回退历史值。
 fn nonzero_top_k(value: usize, fallback: usize) -> usize {
