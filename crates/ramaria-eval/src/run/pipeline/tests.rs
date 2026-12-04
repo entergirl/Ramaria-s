@@ -115,6 +115,7 @@ fn run_state(condition_id: &str, total: usize) -> RunState {
                 budgets: vec![800],
                 question_limit: None,
                 question_sample: None,
+                frozen_dir: None,
                 fold_total: None,
                 fold_indices: None,
                 config_overrides: Default::default(),
@@ -128,6 +129,7 @@ fn run_state(condition_id: &str, total: usize) -> RunState {
             }],
             judge: None,
         },
+        frozen: None,
         language: "zh".to_string(),
         tiers: Vec::new(),
         conditions: vec![ConditionState {

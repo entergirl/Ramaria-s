@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::run::{AnswerModelKind, PlanCounts, RunMatrix, load_tiers, plan_counts};
+use crate::run::{AnswerModelKind, PlanCounts, RunMatrix, apply_frozen, load_tiers, plan_counts};
 
 /// 评测根目录名。
 const EVAL_DIR: &str = ".eval";
@@ -227,7 +227,10 @@ fn preview(path: &Path, root: &Path) -> MatrixPreview {
     let mut preview = MatrixPreview::from_matrix(path, &matrix);
     preview.pace = history_pace(&root.join(EVAL_DIR).join(RUNS_DIR));
     match load_tiers(root, &matrix, None) {
-        Ok(tiers) => preview.counts = Some(plan_counts(&matrix, &tiers)),
+        Ok(mut tiers) => match apply_frozen(&matrix, root, &mut tiers) {
+            Ok(_) => preview.counts = Some(plan_counts(&matrix, &tiers)),
+            Err(error) => preview.error = Some(error.to_string()),
+        },
         Err(error) => preview.error = Some(error.to_string()),
     }
     preview

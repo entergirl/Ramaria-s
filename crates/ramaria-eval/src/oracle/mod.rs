@@ -57,7 +57,7 @@ pub async fn run(
     let matrix = freeze(state.matrix, pipeline);
     let tiers = load_tiers(&cwd, &matrix, None)?;
     let root = output.unwrap_or_else(|| base.join(pipeline.oracle_dir().unwrap_or(ORACLE_DIR)));
-    execute(matrix, root, tiers, RunControl::default()).await
+    execute(&cwd, matrix, root, tiers, RunControl::default()).await
 }
 
 /// 冻结矩阵：管线轴换成指定 oracle 预置上下文，其余轴保持不变。

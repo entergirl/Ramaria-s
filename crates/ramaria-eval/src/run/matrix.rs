@@ -49,6 +49,8 @@ pub struct RunMatrix {
 /// - `budgets`: 注入预算（字符），每项大于 0；
 /// - `question_limit`: 每档题集截断上限，`None` 表示不限；
 /// - `question_sample`: 每档分层抽样题数，`None` 表示不抽样；与 `question_limit` 互斥；
+/// - `frozen_dir`: 冻结题集目录；设置后按 `answerable-{tier}.json` 的题号精确选题，
+///   绕过抽样、折分与题量上限；
 /// - `fold_total` / `fold_indices`: 折分总数与本次运行折号，二者同进同退，需配合抽样使用；
 /// - `config_overrides`: 按点分路径覆盖本条件的配置键，键必须存在于基线配置；
 /// - `strict_isolation`: 是否按条件复制基线库；
@@ -64,6 +66,8 @@ pub struct RunSection {
     pub question_limit: Option<usize>,
     #[serde(default)]
     pub question_sample: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_dir: Option<String>,
     #[serde(default)]
     pub fold_total: Option<u32>,
     #[serde(default)]
@@ -365,6 +369,21 @@ impl RunMatrix {
         }
         if run.question_sample.is_some() && run.question_limit.is_some() {
             return Err("run.question_sample 与 run.question_limit 不能同时设置".to_string());
+        }
+        if let Some(dir) = &run.frozen_dir {
+            if dir.trim().is_empty() {
+                return Err("run.frozen_dir 不能为空".to_string());
+            }
+            if run.question_sample.is_some()
+                || run.question_limit.is_some()
+                || run.fold_total.is_some()
+                || run.fold_indices.is_some()
+            {
+                return Err(
+                    "run.frozen_dir 不能与 question_sample / question_limit / fold 同时设置"
+                        .to_string(),
+                );
+            }
         }
         validate_folds(run)?;
         validate_config_overrides(&run.config_overrides)?;

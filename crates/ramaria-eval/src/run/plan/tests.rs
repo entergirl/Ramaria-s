@@ -312,6 +312,7 @@ fn counts_matrix() -> RunMatrix {
             budgets: vec![800, 1600],
             question_limit: Some(3),
             question_sample: Some(2),
+            frozen_dir: None,
             fold_total: None,
             fold_indices: None,
             config_overrides: Default::default(),

@@ -255,6 +255,7 @@ fn state_with(condition: &str, total: usize, completed: usize, failed: usize) ->
                 budgets: vec![800],
                 question_limit: None,
                 question_sample: None,
+                frozen_dir: None,
                 fold_total: None,
                 fold_indices: None,
                 config_overrides: Default::default(),
@@ -268,6 +269,7 @@ fn state_with(condition: &str, total: usize, completed: usize, failed: usize) ->
             }],
             judge: None,
         },
+        frozen: None,
         language: "zh".to_string(),
         tiers: Vec::new(),
         conditions: vec![ConditionState {

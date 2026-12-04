@@ -4,7 +4,7 @@
 //! - 条件 → 题目两层循环：条件只跑本题集档位，题目按枚举顺序推进
 //! - 失败不中断：单题重试到上限后写失败行继续；条件级失败写告警并把未完成题记为失败
 //! - 断点续跑与状态落盘：已完成题跳过；状态按批落盘、逐题产物逐行追加，中断后都能就地恢复
-//! - 分层抽样只过滤题集：报告落 sample.json，续跑复用同一批题号
+//! - 题集过滤：冻结题集按题号精确选题并重排，分层抽样另落 sample.json；续跑复用同一批题号
 //! - 协作式中断：只在条件边界与逐题派发处检查取消，在飞题目写完再收尾
 //! - 进度事件与密钥：事件只带计数与题号，不记问题、回复与密钥；云端答题模型可用进程内密钥覆盖（只在内存生效，不落库）
 
@@ -153,7 +153,7 @@ pub(crate) async fn run_with_control(
     let matrix = RunMatrix::load(&matrix_path)?;
     let tiers = load_tiers(&cwd, &matrix, corpus.as_deref())?;
     let root = run_root(&cwd, output);
-    execute(matrix, root, tiers, control).await
+    execute(&cwd, matrix, root, tiers, control).await
 }
 
 /// 读取矩阵引用的全部基线档位。
@@ -192,6 +192,7 @@ pub(crate) fn load_tiers(
 /// 按矩阵与档位执行条件循环。
 ///
 /// 参数:
+/// - `cwd`: 当前工作目录（冻结题集相对目录的解析基准）；
 /// - `matrix`: 本次冻结的矩阵（含管线与预算轴）；
 /// - `root`: 运行根目录（已存在则续跑）；
 /// - `tiers`: 已加载的档位，顺序即题目顺序；
@@ -203,19 +204,25 @@ pub(crate) fn load_tiers(
 ///
 /// 说明:
 /// - 只驱动生成与落盘，路径解析留给调用方，使 oracle 子命令可复用同一循环；
+/// - 矩阵声明冻结题集时先按题号精确过滤，再进入抽样（二者在矩阵校验层互斥）；
 /// - 矩阵声明抽样预算时先过滤题集，抽样报告在状态校验通过后落盘；
 /// - 取消在条件边界与逐题派发处检查，装配与索引重建不中途打断。
 pub(crate) async fn execute(
+    cwd: &Path,
     matrix: RunMatrix,
     root: PathBuf,
     tiers: Vec<BaselineTier>,
     control: RunControl,
 ) -> RamariaResult<RunReport> {
-    // ---- 运行根与抽样 ----
+    // ---- 运行根与冻结题集 ----
     let workspace = RunWorkspace::new(&root)?;
-    // 档位引用描述基线产物本身，题数取抽样前的全量。
-    let tier_refs = tier_refs(&tiers)?;
     let mut tiers = tiers;
+    let (frozen, frozen_lines) = match super::frozen::apply(&matrix, cwd, &mut tiers)? {
+        Some(applied) => (Some(applied.state), applied.lines),
+        None => (None, Vec::new()),
+    };
+    // 档位引用描述冻结过滤后的运行题集，题数取抽样前的值。
+    let tier_refs = tier_refs(&tiers)?;
     let sampled = super::sample::apply(&matrix, &root, &mut tiers)?;
 
     // ---- 题集与条件 ----
@@ -227,11 +234,11 @@ pub(crate) async fn execute(
     tracing::info!(has_eval_key = eval_key.is_some(), "评测答题模型密钥来源");
 
     // ---- 运行状态 ----
-    let mut state = RunState::load_or_init(&root, &matrix, &tier_refs, &condition_totals)?;
+    let mut state = RunState::load_or_init(&root, &matrix, &tier_refs, &condition_totals, frozen)?;
     if let Some(report) = &sampled.report {
         super::sample::write(&root, report)?;
     }
-    for line in &sampled.lines {
+    for line in frozen_lines.iter().chain(sampled.lines.iter()) {
         eprintln!("{line}");
     }
 

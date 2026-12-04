@@ -83,6 +83,7 @@ fn matrix_with_folds(
             budgets: vec![400],
             question_limit: None,
             question_sample: Some(per_tier),
+            frozen_dir: None,
             fold_total,
             fold_indices,
             config_overrides: Default::default(),

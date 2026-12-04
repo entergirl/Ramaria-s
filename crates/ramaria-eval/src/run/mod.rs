@@ -26,6 +26,7 @@ pub use context::build_full_context;
 #[cfg(test)]
 pub(crate) use control::ConditionPlan;
 pub(crate) use control::{ItemEvent, RunControl, RunEvent, RunStarted};
+pub(crate) use frozen::apply as apply_frozen;
 pub use frozen::{
     FROZEN_ARTIFACT_KIND, FROZEN_SCHEMA_VERSION, FreezeOptions, FreezeReport, FrozenFile,
     FrozenQuestions, freeze, hash_question_set,

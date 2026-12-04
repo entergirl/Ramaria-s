@@ -14,6 +14,7 @@ use chrono::{SecondsFormat, Utc};
 use ramaria_core::error::{RamariaError, RamariaResult};
 use serde::{Deserialize, Serialize};
 
+use super::frozen::RunFrozenState;
 use super::matrix::RunMatrix;
 use super::workspace::RUN_FILE;
 
@@ -26,13 +27,14 @@ pub const RUN_ARTIFACT_KIND: &str = "ramaria_eval_run";
 /// 状态文件自身的 schema 版本。
 ///
 /// 版本差异:
+/// - 3: 新增冻结题集引用（`frozen`）；
 /// - 2: 逐题产物带判分原料（`evidence` / `question_type` / `score_points`）；
 /// - 1: 逐题产物只有题目与召回，判分原料需回读基线。
 ///
 /// 说明:
 /// - 版本只描述本进程写出的产物形态，不参与读取校验：旧目录照常续跑，
 ///   已存在 `run.json` 里的版本值不会被改写。
-pub const RUN_SCHEMA_VERSION: u32 = 2;
+pub const RUN_SCHEMA_VERSION: u32 = 3;
 
 // =========================================================
 // 状态结构
@@ -86,6 +88,7 @@ pub struct ConditionState {
 /// - `run_id`: 运行根目录名；
 /// - `created_at` / `updated_at`: UTC RFC3339（秒级，Z 结尾）；
 /// - `matrix`: 冻结的矩阵定义，重入时逐值比对；
+/// - `frozen`: 冻结题集引用（目录、每档题集哈希与可答数）；未声明时为 `None`；
 /// - `language`: 语料语言标签；
 /// - `tiers` / `conditions`: 档位引用与条件计数；
 /// - `elapsed_ms`: 累计耗时；
@@ -99,6 +102,8 @@ pub struct RunState {
     pub updated_at: String,
     pub status: RunStatus,
     pub matrix: RunMatrix,
+    #[serde(default)]
+    pub frozen: Option<RunFrozenState>,
     pub language: String,
     pub tiers: Vec<RunTierRef>,
     pub conditions: Vec<ConditionState>,
@@ -163,17 +168,19 @@ impl RunState {
     /// - `root`: 运行根目录（`run.json` 所在目录）；
     /// - `matrix`: 本次矩阵；
     /// - `tiers`: 本次档位引用；
-    /// - `condition_totals`: 每个条件的计划题目数。
+    /// - `condition_totals`: 每个条件的计划题目数；
+    /// - `frozen`: 本次冻结题集引用；矩阵未声明 `frozen_dir` 时为 `None`。
     ///
     /// 返回:
     /// - 新建：状态为运行中、计数清零，并立即落盘；
     /// - 已有：保留计数供续跑，状态回到运行中；旧产物版本号原样保留，不按版本拒绝；
-    /// - 已有状态的矩阵与入参不一致返回 `Validation`（提示换 `--output` 或删旧目录）。
+    /// - 已有状态的矩阵或冻结题集与入参不一致返回 `Validation`（提示换 `--output` 或删旧目录）。
     pub fn load_or_init(
         root: &Path,
         matrix: &RunMatrix,
         tiers: &[RunTierRef],
         condition_totals: &[(String, usize)],
+        frozen: Option<RunFrozenState>,
     ) -> RamariaResult<Self> {
         let path = root.join(RUN_FILE);
         if path.is_file() {
@@ -191,6 +198,12 @@ impl RunState {
             if expected != actual {
                 return Err(RamariaError::validation(format!(
                     "运行目录的矩阵与本次矩阵不一致: {}（请更换 --output 或删除该目录后重跑）",
+                    root.display()
+                )));
+            }
+            if state.frozen != frozen {
+                return Err(RamariaError::validation(format!(
+                    "运行目录的冻结题集与本次不一致: {}（请更换 --output 或删除该目录后重跑）",
                     root.display()
                 )));
             }
@@ -214,6 +227,7 @@ impl RunState {
             updated_at: now,
             status: RunStatus::Running,
             matrix: matrix.clone(),
+            frozen,
             language: matrix.run.language.clone(),
             tiers: tiers.to_vec(),
             conditions: condition_totals

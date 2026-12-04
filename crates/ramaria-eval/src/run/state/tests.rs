@@ -41,6 +41,7 @@ fn matrix(budgets: Vec<u32>) -> RunMatrix {
             budgets,
             question_limit: None,
             question_sample: None,
+            frozen_dir: None,
             fold_total: None,
             fold_indices: None,
             config_overrides: Default::default(),
@@ -85,7 +86,8 @@ fn init_writes_running_state() {
     std::fs::create_dir_all(&dir).expect("目录应可创建");
     let matrix = matrix(vec![800]);
 
-    let state = RunState::load_or_init(&dir, &matrix, &tiers(), &totals()).expect("新建状态应成功");
+    let state =
+        RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), None).expect("新建状态应成功");
 
     assert_eq!(state.artifact_kind, RUN_ARTIFACT_KIND);
     assert_eq!(state.schema_version, RUN_SCHEMA_VERSION);
@@ -116,7 +118,7 @@ fn reload_keeps_counts_and_resets_status() {
     let matrix = matrix(vec![800]);
 
     let mut first =
-        RunState::load_or_init(&dir, &matrix, &tiers(), &totals()).expect("新建状态应成功");
+        RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), None).expect("新建状态应成功");
     first.status = RunStatus::Completed;
     first.conditions[0].completed = 2;
     first.conditions[0].failed = 1;
@@ -124,7 +126,8 @@ fn reload_keeps_counts_and_resets_status() {
     first.warnings.push("索引未就绪".to_string());
     first.save(&dir).expect("状态应可写");
 
-    let again = RunState::load_or_init(&dir, &matrix, &tiers(), &totals()).expect("重入应成功");
+    let again =
+        RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), None).expect("重入应成功");
     assert_eq!(again.status, RunStatus::Running, "重入应回到运行中");
     assert_eq!(again.conditions[0].completed, 2);
     assert_eq!(again.conditions[0].failed, 1);
@@ -138,9 +141,10 @@ fn reload_keeps_counts_and_resets_status() {
 fn reload_rejects_matrix_mismatch() {
     let dir = temp_dir("mismatch");
     std::fs::create_dir_all(&dir).expect("目录应可创建");
-    RunState::load_or_init(&dir, &matrix(vec![800]), &tiers(), &totals()).expect("新建状态应成功");
+    RunState::load_or_init(&dir, &matrix(vec![800]), &tiers(), &totals(), None)
+        .expect("新建状态应成功");
 
-    let error = RunState::load_or_init(&dir, &matrix(vec![1600]), &tiers(), &totals())
+    let error = RunState::load_or_init(&dir, &matrix(vec![1600]), &tiers(), &totals(), None)
         .expect_err("矩阵不一致应报错");
     assert!(
         matches!(&error, RamariaError::Validation { .. }),
@@ -157,6 +161,98 @@ fn reload_rejects_matrix_mismatch() {
     cleanup(&dir);
 }
 
+/// 旧 run.json（缺 frozen / frozen_dir 键）可按未启用冻结续跑。
+#[test]
+fn reload_accepts_pre_frozen_state() {
+    let dir = temp_dir("legacy");
+    std::fs::create_dir_all(&dir).expect("目录应可创建");
+    let matrix = matrix(vec![800]);
+    RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), None).expect("新建状态应成功");
+
+    let path = dir.join(RUN_FILE);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("状态应可读"))
+            .expect("状态应可解析");
+    value
+        .as_object_mut()
+        .expect("状态应为对象")
+        .remove("frozen");
+    value["matrix"]["run"]
+        .as_object_mut()
+        .expect("矩阵 run 应为对象")
+        .remove("frozen_dir");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&value).expect("状态应可序列化"),
+    )
+    .expect("状态应可写");
+
+    RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), None)
+        .expect("旧状态应可按未启用冻结续跑");
+    cleanup(&dir);
+}
+
+/// 冻结题集引用落盘往返，变更后拒绝复用旧目录。
+#[test]
+fn frozen_state_roundtrip_and_mismatch() {
+    let dir = temp_dir("frozen");
+    std::fs::create_dir_all(&dir).expect("目录应可创建");
+    let matrix = matrix(vec![800]);
+    let frozen = RunFrozenState {
+        dir: ".eval/frozen".to_string(),
+        corpus_sha256: "corpus-sha".to_string(),
+        tiers: vec![crate::run::frozen::RunFrozenTierState {
+            tier: "u1-m1".to_string(),
+            file: "answerable-u1-m1.json".to_string(),
+            question_set_sha256: "set-sha".to_string(),
+            answerable: 247,
+            total: 300,
+        }],
+    };
+
+    RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), Some(frozen.clone()))
+        .expect("新建状态应成功");
+    assert_eq!(
+        read_state(&dir).frozen,
+        Some(frozen.clone()),
+        "冻结引用应落盘"
+    );
+
+    RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), Some(frozen))
+        .expect("冻结引用未变时应可重入");
+
+    let changed = RunFrozenState {
+        corpus_sha256: "other".to_string(),
+        ..run_frozen_fixture()
+    };
+    let error = RunState::load_or_init(&dir, &matrix, &tiers(), &totals(), Some(changed))
+        .expect_err("冻结题集变更应报错");
+    assert!(
+        matches!(&error, RamariaError::Validation { .. }),
+        "应为 Validation，实际 {error:?}"
+    );
+    assert!(
+        error.to_string().contains("冻结题集"),
+        "文案应说明冻结题集不一致，实际 {error}"
+    );
+    cleanup(&dir);
+}
+
+/// 冻结引用夹具（与落盘用例同形）。
+fn run_frozen_fixture() -> RunFrozenState {
+    RunFrozenState {
+        dir: ".eval/frozen".to_string(),
+        corpus_sha256: "corpus-sha".to_string(),
+        tiers: vec![crate::run::frozen::RunFrozenTierState {
+            tier: "u1-m1".to_string(),
+            file: "answerable-u1-m1.json".to_string(),
+            question_set_sha256: "set-sha".to_string(),
+            answerable: 247,
+            total: 300,
+        }],
+    }
+}
+
 // =========================================================
 // 计数重建
 // =========================================================
@@ -167,7 +263,7 @@ fn recount_uses_last_record_per_key() {
     let dir = temp_dir("recount");
     std::fs::create_dir_all(&dir).expect("目录应可创建");
     let totals = vec![("c1".to_string(), 2usize), ("c2".to_string(), 1usize)];
-    let mut state = RunState::load_or_init(&dir, &matrix(vec![800]), &tiers(), &totals)
+    let mut state = RunState::load_or_init(&dir, &matrix(vec![800]), &tiers(), &totals, None)
         .expect("新建状态应成功");
 
     state.recount(&[

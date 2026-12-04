@@ -6,15 +6,19 @@
 //! - 题集哈希按字典序题号逐行 SHA-256，命令可复算一致
 //! - 冻结文件与运行产物解耦：写入 `.eval/frozen/`，`--check` 只核对不写盘
 //! - 语料身份（名称 / 版本 / 摘要）取自逐题条件行，跨运行必须一致
+//! - 运行接入按冻结题号精确过滤并重排各档题目，状态记录目录、哈希与题数
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use ramaria_core::error::{RamariaError, RamariaResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::baseline::QrelsRow;
+
 use super::matrix::RunMatrix;
+use super::plan::BaselineTier;
 use super::workspace::{ITEMS_FILE, tier_slug};
 
 #[cfg(test)]
@@ -385,4 +389,221 @@ fn check_file(path: &Path, expected: &FrozenQuestions) -> RamariaResult<()> {
         )));
     }
     Ok(())
+}
+
+// =========================================================
+// 运行接入
+// =========================================================
+
+/// 运行状态中的冻结题集引用（`run.json.frozen`）。
+///
+/// 字段约定:
+/// - `dir`: 矩阵声明的目录原文（相对目录保留相对写法，便于换机核对）；
+/// - `corpus_sha256`: 冻结文件记录的语料哈希，跨档必须一致；
+/// - `tiers`: 每档的冻结文件、题集哈希与可答数，按矩阵档位顺序排列。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFrozenState {
+    pub dir: String,
+    pub corpus_sha256: String,
+    pub tiers: Vec<RunFrozenTierState>,
+}
+
+/// 单个档位的冻结题集记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFrozenTierState {
+    pub tier: String,
+    pub file: String,
+    pub question_set_sha256: String,
+    /// 冻结题集的可答题数（实际进入运行的题数）。
+    pub answerable: usize,
+    /// 冻结文件记录的抽样总数（可答数的分母）。
+    pub total: usize,
+}
+
+/// 冻结题集应用结果。
+///
+/// 字段约定:
+/// - `state`: 写入 `run.json` 的冻结引用；
+/// - `lines`: 每档一行的人读提示。
+#[derive(Debug)]
+pub(crate) struct AppliedFrozen {
+    pub state: RunFrozenState,
+    pub lines: Vec<String>,
+}
+
+/// 按冻结题集过滤并重排档位题目。
+///
+/// 参数:
+/// - `matrix`: 已校验矩阵（读取 `run.frozen_dir`）；
+/// - `cwd`: 相对目录的解析基准；
+/// - `tiers`: 已加载档位，就地替换为冻结题号顺序。
+///
+/// 返回:
+/// - 矩阵未声明 `frozen_dir` 时为 `None`；
+/// - 声明时返回每档哈希记录与人读提示；
+/// - 文件缺失 / 解析失败、类型或版本不符、档位或语料不匹配、题号缺失或重复、
+///   哈希不一致返回 `Validation`，文案带档位、题号或文件名。
+///
+/// 说明: 题号顺序取冻结文件中的字典序；两臂引用同一目录时题号顺序逐项一致。
+pub(crate) fn apply(
+    matrix: &RunMatrix,
+    cwd: &Path,
+    tiers: &mut [BaselineTier],
+) -> RamariaResult<Option<AppliedFrozen>> {
+    let Some(raw_dir) = matrix.run.frozen_dir.as_deref() else {
+        return Ok(None);
+    };
+    let dir = if Path::new(raw_dir).is_absolute() {
+        PathBuf::from(raw_dir)
+    } else {
+        cwd.join(raw_dir)
+    };
+
+    let mut state = RunFrozenState {
+        dir: raw_dir.to_string(),
+        corpus_sha256: String::new(),
+        tiers: Vec::with_capacity(tiers.len()),
+    };
+    let mut lines = Vec::with_capacity(tiers.len());
+
+    for tier in tiers.iter_mut() {
+        let tier_id = tier.manifest.tier.id.clone();
+        let file = format!("answerable-{}.json", tier_slug(&tier_id));
+        let path = dir.join(&file);
+        let frozen = read_frozen(&path)?;
+        validate_identity(&frozen, tier, &path)?;
+        let selected = select_rows(&frozen, tier, &path)?;
+        let count = selected.len();
+        tier.rows = selected;
+
+        if state.corpus_sha256.is_empty() {
+            state.corpus_sha256 = frozen.corpus_sha256.clone();
+        } else if state.corpus_sha256 != frozen.corpus_sha256 {
+            return Err(RamariaError::validation(format!(
+                "冻结题集语料哈希跨档不一致: 档位 {tier_id}（{} 与 {}）",
+                state.corpus_sha256, frozen.corpus_sha256
+            )));
+        }
+
+        lines.push(format!(
+            "档位 {tier_id}: 冻结 {count}/{}（题集 {}）",
+            frozen.total, frozen.question_set_sha256
+        ));
+        state.tiers.push(RunFrozenTierState {
+            tier: tier_id,
+            file,
+            question_set_sha256: frozen.question_set_sha256,
+            answerable: frozen.answerable,
+            total: frozen.total,
+        });
+    }
+
+    Ok(Some(AppliedFrozen { state, lines }))
+}
+
+/// 读取并解析单个冻结文件，校验类型与版本。
+fn read_frozen(path: &Path) -> RamariaResult<FrozenQuestions> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        RamariaError::io(
+            format!(
+                "读取冻结题集失败: {}（请先用 eval freeze 生成）",
+                path.display()
+            ),
+            Some(error),
+        )
+    })?;
+    let frozen: FrozenQuestions = serde_json::from_str(&text).map_err(|error| {
+        RamariaError::validation(format!("解析冻结题集失败: {}: {error}", path.display()))
+    })?;
+    if frozen.artifact_kind != FROZEN_ARTIFACT_KIND {
+        return Err(RamariaError::validation(format!(
+            "冻结题集类型不符: 期望 {FROZEN_ARTIFACT_KIND}，实际 {}（{}）",
+            frozen.artifact_kind,
+            path.display()
+        )));
+    }
+    if frozen.schema_version != FROZEN_SCHEMA_VERSION {
+        return Err(RamariaError::validation(format!(
+            "冻结题集版本不符: 期望 {FROZEN_SCHEMA_VERSION}，实际 {}（{}）",
+            frozen.schema_version,
+            path.display()
+        )));
+    }
+    Ok(frozen)
+}
+
+/// 校验冻结文件与档位、语料的身份一致性，以及题集自身的完整与哈希。
+fn validate_identity(
+    frozen: &FrozenQuestions,
+    tier: &BaselineTier,
+    path: &Path,
+) -> RamariaResult<()> {
+    let tier_id = &tier.manifest.tier.id;
+    if frozen.tier != *tier_id {
+        return Err(RamariaError::validation(format!(
+            "冻结题集档位不匹配: 文件记录 {}，当前档位 {}（{}）",
+            frozen.tier,
+            tier_id,
+            path.display()
+        )));
+    }
+    if frozen.corpus_sha256 != tier.manifest.corpus.sha256 {
+        return Err(RamariaError::validation(format!(
+            "冻结题集语料哈希与档位不一致: 档位 {tier_id}（冻结 {} / 清单 {}）",
+            frozen.corpus_sha256, tier.manifest.corpus.sha256
+        )));
+    }
+    if frozen.answerable != frozen.question_ids.len() {
+        return Err(RamariaError::validation(format!(
+            "冻结题集可答数与题号数不一致: 档位 {tier_id}（answerable {} / 题号 {}）",
+            frozen.answerable,
+            frozen.question_ids.len()
+        )));
+    }
+    for pair in frozen.question_ids.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(RamariaError::validation(format!(
+                "冻结题集题号重复或未按字典序升序: 档位 {tier_id}（{}）",
+                pair[1]
+            )));
+        }
+    }
+    let recomputed = hash_question_set(&frozen.question_ids);
+    if recomputed != frozen.question_set_sha256 {
+        return Err(RamariaError::validation(format!(
+            "冻结题集哈希不一致: 档位 {tier_id}（文件 {} / 复算 {}）",
+            frozen.question_set_sha256, recomputed
+        )));
+    }
+    Ok(())
+}
+
+/// 按冻结题号顺序取出题目行；题号缺失或档位内重复返回字段级错误。
+fn select_rows(
+    frozen: &FrozenQuestions,
+    tier: &BaselineTier,
+    path: &Path,
+) -> RamariaResult<Vec<QrelsRow>> {
+    let tier_id = &tier.manifest.tier.id;
+    let mut rows = HashMap::with_capacity(tier.rows.len());
+    for row in &tier.rows {
+        if rows.insert(row.question_id.as_str(), row.clone()).is_some() {
+            return Err(RamariaError::validation(format!(
+                "档位内题号重复: {}（档位 {tier_id}）",
+                row.question_id
+            )));
+        }
+    }
+
+    let mut selected = Vec::with_capacity(frozen.question_ids.len());
+    for question_id in &frozen.question_ids {
+        let Some(row) = rows.remove(question_id.as_str()) else {
+            return Err(RamariaError::validation(format!(
+                "冻结题集题号不存在于档位: {question_id}（档位 {tier_id}，{}）",
+                path.display()
+            )));
+        };
+        selected.push(row);
+    }
+    Ok(selected)
 }

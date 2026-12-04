@@ -655,3 +655,151 @@ fn config_overrides_reject_invalid_paths() {
         cleanup(&dir);
     }
 }
+
+// =========================================================
+// 冻结题集
+// =========================================================
+
+/// `frozen_dir` 缺省为 None，声明后原样保留。
+#[test]
+fn frozen_dir_parses() {
+    let dir = temp_dir("frozen-parse");
+    let matrix = load_text(&dir, MINIMAL).expect("矩阵应可加载");
+    assert_eq!(matrix.run.frozen_dir, None, "缺省不启用冻结题集");
+    cleanup(&dir);
+
+    let dir = temp_dir("frozen-parse-set");
+    let text = MINIMAL.replace(
+        "budgets = [400]",
+        "budgets = [400]\nfrozen_dir = \".eval/frozen\"",
+    );
+    let matrix = load_text(&dir, &text).expect("冻结目录应可加载");
+    assert_eq!(matrix.run.frozen_dir.as_deref(), Some(".eval/frozen"));
+    let value = serde_json::to_value(&matrix).expect("矩阵应可序列化");
+    assert_eq!(
+        value["run"]["frozen_dir"], ".eval/frozen",
+        "run.json 冻结的矩阵应保留 frozen_dir"
+    );
+    cleanup(&dir);
+}
+
+/// 冻结目录为空或与抽样 / 题量上限 / 折分同时设置时被拒绝。
+#[test]
+fn frozen_dir_rejects_empty_and_sampling_conflicts() {
+    let cases = [
+        ("frozen_dir = \"  \"", "run.frozen_dir 不能为空"),
+        (
+            "frozen_dir = \".eval/frozen\"\nquestion_sample = 300",
+            "question_sample",
+        ),
+        (
+            "frozen_dir = \".eval/frozen\"\nquestion_limit = 10",
+            "question_limit",
+        ),
+        (
+            "frozen_dir = \".eval/frozen\"\nfold_total = 3\nfold_indices = [0]",
+            "fold",
+        ),
+    ];
+    for (index, (extra, expected)) in cases.iter().enumerate() {
+        let dir = temp_dir(&format!("frozen-bad-{index}"));
+        let path = write_matrix(
+            &dir,
+            &toml_with("[\"u1-m1\"]", "[\"layered\"]", "[400]", extra),
+        );
+        let error = RunMatrix::load(&path).expect_err("冻结目录冲突应报错");
+        assert!(
+            error.to_string().contains(expected),
+            "文案应含 {expected}，实际 {error}"
+        );
+        cleanup(&dir);
+    }
+}
+
+/// 四套 M2R 矩阵的关键字段组合可解析：基线覆盖键、M2R 管线轴、008/009 单档臂。
+#[test]
+fn m2r_matrix_shapes_parse() {
+    let baseline_overrides = concat!(
+        "frozen_dir = \".eval/frozen\"\n",
+        "\n[run.config_overrides]\n",
+        "\"injection_budget.enabled\" = false\n",
+        "\"retrieval.memory_layer_budget_chars\" = 1600\n",
+        "\"utt.excerpt_max_chars\" = 0\n",
+        "\"retrieval.l1_retrieve_top_k\" = 20\n",
+        "\"retrieval.l2_retrieve_top_k\" = 20\n",
+        "\"utt.retrieve_top_k\" = 20\n",
+        "\"retrieval.rag_max_memories\" = 20\n",
+        "\"decay.enabled\" = true",
+    );
+    let dir = temp_dir("m2r-baseline");
+    let matrix = load_text(
+        &dir,
+        &toml_with(
+            "[\"u1-y1\", \"u10-y1\"]",
+            "[\"layered\"]",
+            "[1600]",
+            baseline_overrides,
+        ),
+    )
+    .expect("基线臂矩阵应可加载");
+    assert_eq!(matrix.run.frozen_dir.as_deref(), Some(".eval/frozen"));
+    assert_eq!(
+        matrix.run.config_overrides.len(),
+        8,
+        "基线臂应固定 8 个覆盖键"
+    );
+    assert_eq!(
+        matrix.run.config_overrides.get("injection_budget.enabled"),
+        Some(&toml::Value::Boolean(false))
+    );
+    assert_eq!(
+        matrix
+            .run
+            .config_overrides
+            .get("retrieval.l1_retrieve_top_k"),
+        Some(&toml::Value::Integer(20))
+    );
+    cleanup(&dir);
+
+    let dir = temp_dir("m2r-main");
+    let matrix = load_text(
+        &dir,
+        &toml_with(
+            "[\"u1-y1\", \"u10-y1\"]",
+            "[\"b0\", \"flat-rag\", \"l1\", \"l1-l2\", \"l1-l2-l3\", \"l1-l2-l3-utt\", \"layered\"]",
+            "[1600]",
+            "frozen_dir = \".eval/frozen\"",
+        ),
+    )
+    .expect("M2R 矩阵应可加载");
+    assert_eq!(matrix.run.pipelines.len(), 7, "M2R 主运行应 7 条管线");
+    assert!(matrix.run.config_overrides.is_empty(), "M2R 不写覆盖");
+    cleanup(&dir);
+
+    for (tag, extra) in [
+        ("m2r-no-rrf", "frozen_dir = \".eval/frozen\""),
+        (
+            "m2r-decay-off",
+            "frozen_dir = \".eval/frozen\"\n\n[run.config_overrides]\n\"decay.enabled\" = false",
+        ),
+    ] {
+        let dir = temp_dir(tag);
+        let matrix = load_text(
+            &dir,
+            &toml_with(
+                "[\"u10-y1\"]",
+                "[\"layered\", \"l1-l2\", \"l1-l2-l3-utt\"]",
+                "[1600]",
+                extra,
+            ),
+        )
+        .expect("单档臂矩阵应可加载");
+        assert_eq!(matrix.run.tiers, vec!["u10-y1".to_string()]);
+        assert_eq!(matrix.run.pipelines.len(), 3);
+        assert_eq!(
+            matrix.run.config_overrides.len(),
+            if tag == "m2r-decay-off" { 1 } else { 0 }
+        );
+        cleanup(&dir);
+    }
+}
