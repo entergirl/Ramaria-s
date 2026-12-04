@@ -142,6 +142,7 @@ fn validate_and_build_evidence_notes_present() {
         salience: Some(0.5),
         situation_strength: None,
         evidence_notes: Some(vec![EvidenceNote::new("用户提到项目截止日期临近")]),
+        entities: None,
         continuation: None,
     };
     let sid = ramaria_core::types::new_id();
@@ -163,6 +164,7 @@ fn validate_and_build_evidence_notes_missing_downgrades() {
         salience: Some(0.5),
         situation_strength: None,
         evidence_notes: None,
+        entities: None,
         continuation: None,
     };
     let sid = ramaria_core::types::new_id();

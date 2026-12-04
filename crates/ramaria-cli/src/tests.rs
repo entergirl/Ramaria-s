@@ -167,19 +167,42 @@ fn eval_subcommands_parse() {
         "eval",
         "oracle",
         "run-1",
+        "--pipeline",
+        "oracle-raw-full",
         "--output",
         "out/oracle",
     ])
     .expect("eval oracle 应可解析");
     match cli.command {
         Commands::Eval(EvalArgs {
-            command: Some(EvalCmd::Oracle { run_id, output }),
+            command:
+                Some(EvalCmd::Oracle {
+                    run_id,
+                    pipeline,
+                    output,
+                }),
             ..
         }) => {
             assert_eq!(run_id, "run-1");
+            assert_eq!(pipeline, "oracle-raw-full");
             assert_eq!(output, Some(PathBuf::from("out/oracle")));
         }
         _ => panic!("应解析为 Eval::Oracle，实际解析为其他命令"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "ramaria", "eval", "freeze", "--run", "v32-main", "--run", "v32-m2", "--check",
+    ])
+    .expect("eval freeze 应可解析");
+    match cli.command {
+        Commands::Eval(EvalArgs {
+            command: Some(EvalCmd::Freeze { runs, check, .. }),
+            ..
+        }) => {
+            assert_eq!(runs, vec!["v32-main".to_string(), "v32-m2".to_string()]);
+            assert!(check, "应解析出核对开关");
+        }
+        _ => panic!("应解析为 Eval::Freeze，实际解析为其他命令"),
     }
 
     let cli =

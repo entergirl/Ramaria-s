@@ -114,10 +114,10 @@ pub enum AnswerModelKind {
 /// 注入管线组合。
 ///
 /// 状态:
-/// - 九个变体覆盖无记忆基线、分层全开、逐层消融、flat-RAG、full-context 与 oracle 预置上下文；
+/// - 十二个变体覆盖无记忆基线、分层全开、逐层消融、flat-RAG、full-context 与四档 oracle 预置上下文；
 /// - `mask()` 只做减法：开启不等于必然注入，配置闸门与检索命中照常生效。
 ///
-/// 说明: `OracleL1` 不出现在矩阵文件里，只由 oracle 子命令在冻结矩阵时替换得到。
+/// 说明: oracle 四档不出现在矩阵文件里，只由 oracle 子命令在冻结矩阵时替换得到。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pipeline {
     /// 无记忆基线：九层全关，无预置上下文
@@ -147,6 +147,15 @@ pub enum Pipeline {
     /// 不召回，由运行器注入 gold 覆盖到的 L1 摘要（压缩层 oracle）
     #[serde(rename = "oracle-l1")]
     OracleL1,
+    /// 不召回，注入 gold 覆盖到的 L1 摘要与 1–2 条证据线索
+    #[serde(rename = "oracle-l1+evidence")]
+    OracleL1Evidence,
+    /// 不召回，注入 gold 覆盖到的 L1 区间原文（1600 字符预算）
+    #[serde(rename = "oracle-raw-1600")]
+    OracleRaw1600,
+    /// 不召回，注入 gold 覆盖到的 L1 区间原文（不设字符预算）
+    #[serde(rename = "oracle-raw-full")]
+    OracleRawFull,
 }
 
 impl Pipeline {
@@ -162,6 +171,57 @@ impl Pipeline {
             Self::FlatRag => "flat-rag",
             Self::FullContext => "full-context",
             Self::OracleL1 => "oracle-l1",
+            Self::OracleL1Evidence => "oracle-l1+evidence",
+            Self::OracleRaw1600 => "oracle-raw-1600",
+            Self::OracleRawFull => "oracle-raw-full",
+        }
+    }
+
+    /// 是否为 oracle 预置上下管线。
+    ///
+    /// 说明: oracle 管线不经过召回，不重建索引，条件内恒串行，且只能由
+    /// oracle 子命令在冻结矩阵时声明。
+    pub fn is_oracle(&self) -> bool {
+        matches!(
+            self,
+            Self::OracleL1 | Self::OracleL1Evidence | Self::OracleRaw1600 | Self::OracleRawFull
+        )
+    }
+
+    /// oracle 管线对应的默认输出子目录名。
+    ///
+    /// 返回:
+    /// - oracle 管线返回相对被引用运行根的目录名；
+    /// - 非 oracle 管线返回 `None`。
+    ///
+    /// 说明: `oracle-l1` 沿用 `oracle`，保持既有报告自动发现路径不变。
+    pub fn oracle_dir(&self) -> Option<&'static str> {
+        match self {
+            Self::OracleL1 => Some("oracle"),
+            Self::OracleL1Evidence => Some("oracle-l1-evidence"),
+            Self::OracleRaw1600 => Some("oracle-raw-1600"),
+            Self::OracleRawFull => Some("oracle-raw-full"),
+            _ => None,
+        }
+    }
+
+    /// 解析 oracle 管线名（命令行口径）。
+    ///
+    /// 参数:
+    /// - `raw`: 管线名，首尾空白忽略。
+    ///
+    /// 返回:
+    /// - 四个 oracle 管线之一；
+    /// - 其它取值返回 `Validation`，文案列出可选名。
+    pub fn parse_oracle(raw: &str) -> RamariaResult<Self> {
+        match raw.trim() {
+            "oracle-l1" => Ok(Self::OracleL1),
+            "oracle-l1+evidence" => Ok(Self::OracleL1Evidence),
+            "oracle-raw-1600" => Ok(Self::OracleRaw1600),
+            "oracle-raw-full" => Ok(Self::OracleRawFull),
+            other => Err(RamariaError::validation(format!(
+                "未知 oracle 管线: {other}（可选: oracle-l1 / oracle-l1+evidence / oracle-raw-1600 / oracle-raw-full）"
+            ))),
         }
     }
 
@@ -180,7 +240,8 @@ impl Pipeline {
             Self::L1L2L3 => memory_mask(true, true, true, false),
             Self::L1L2L3Utt => memory_mask(true, true, true, true),
             Self::FlatRag => memory_mask(false, false, false, true),
-            Self::B0 | Self::FullContext | Self::OracleL1 => {
+            Self::B0 | Self::FullContext => memory_mask(false, false, false, false),
+            Self::OracleL1 | Self::OracleL1Evidence | Self::OracleRaw1600 | Self::OracleRawFull => {
                 memory_mask(false, false, false, false)
             }
         }
@@ -274,7 +335,7 @@ impl RunMatrix {
     ///
     /// 说明:
     /// - 校验失败返回字段级原因，由 `load` 补上文件路径；
-    /// - `b0` 允许出现在矩阵文件，`oracle-l1` 只由 oracle 子命令在冻结矩阵时生成；
+    /// - `b0` 允许出现在矩阵文件，oracle 四档只由 oracle 子命令在冻结矩阵时生成；
     /// - 不校验语料是否存在、档位产物是否已构建。
     fn validate(&self) -> Result<(), String> {
         let run = &self.run;
@@ -284,10 +345,11 @@ impl RunMatrix {
         if run.pipelines.is_empty() {
             return Err("run.pipelines 不能为空".to_string());
         }
-        if run.pipelines.contains(&Pipeline::OracleL1) {
-            return Err(
-                "run.pipelines 不能包含 oracle-l1：该管线只能由 eval oracle 生成".to_string(),
-            );
+        if let Some(oracle) = run.pipelines.iter().find(|pipeline| pipeline.is_oracle()) {
+            return Err(format!(
+                "run.pipelines 不能包含 {}：该管线只能由 eval oracle 生成",
+                oracle.as_str()
+            ));
         }
         if run.budgets.is_empty() {
             return Err("run.budgets 不能为空".to_string());

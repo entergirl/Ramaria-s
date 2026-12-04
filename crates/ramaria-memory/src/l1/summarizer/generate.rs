@@ -123,7 +123,9 @@ impl<'a> L1Summarizer<'a> {
         l1.persona_uid = projection
             .map(str::to_string)
             .or_else(|| self.config.persona_uid.clone());
-        l1.context_json = self.config.context_json.clone();
+        let entities = normalize_entities(parsed.entities.as_ref());
+        l1.context_json =
+            merge_context_entities(self.config.context_json.as_deref(), entities.as_ref());
         // 优先使用 LLM 输出的 situation_strength，缺失时回退 config 默认值
         l1.situation_strength = parsed
             .situation_strength
@@ -448,6 +450,109 @@ impl<'a> L1Summarizer<'a> {
 }
 
 // =========================================================
+// 实体槽位
+// =========================================================
+
+/// 单类实体最多写入的条数（防御模型输出超长列表）。
+const ENTITY_ITEMS_PER_CATEGORY: usize = 20;
+
+/// 单条实体最多保留的字符数。
+const ENTITY_ITEM_MAX_CHARS: usize = 40;
+
+/// 归一后的实体槽位。
+///
+/// 字段约定:
+/// - `persons` / `works` / `numbers`: 去空白、去重后的实体名，保持模型输出顺序；
+/// - 三类全空视为未生成，按现行 `context_json` 格式回退。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EntitySlots {
+    persons: Vec<String>,
+    works: Vec<String>,
+    numbers: Vec<String>,
+}
+
+impl EntitySlots {
+    /// 三类均为空。
+    fn is_empty(&self) -> bool {
+        self.persons.is_empty() && self.works.is_empty() && self.numbers.is_empty()
+    }
+}
+
+/// 宽容归一模型返回的实体对象。
+///
+/// 参数:
+/// - `value`: `entities` 字段的原始 JSON 值。
+///
+/// 返回:
+/// - 对象且至少一类有有效字符串时返回归一结果；
+/// - 非对象、分类非数组或三类全空返回 `None`（回退现行格式）。
+fn normalize_entities(value: Option<&serde_json::Value>) -> Option<EntitySlots> {
+    let object = value?.as_object()?;
+    let mut slots = EntitySlots::default();
+    for (key, target) in [
+        ("persons", &mut slots.persons),
+        ("works", &mut slots.works),
+        ("numbers", &mut slots.numbers),
+    ] {
+        let Some(items) = object.get(key).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(text) = item.as_str() else {
+                continue;
+            };
+            let text = ramaria_core::text::truncate_chars_bare(text.trim(), ENTITY_ITEM_MAX_CHARS);
+            if text.is_empty() || target.iter().any(|existing| existing == &text) {
+                continue;
+            }
+            if target.len() >= ENTITY_ITEMS_PER_CATEGORY {
+                break;
+            }
+            target.push(text);
+        }
+    }
+    (!slots.is_empty()).then_some(slots)
+}
+
+/// 把实体槽位合并进既有 `context_json`。
+///
+/// 参数:
+/// - `base`: 构造阶段注入的分组上下文（`{"chat_partners": [...]}`，可为 None）；
+/// - `entities`: 归一后的实体槽位；None 表示模型未返回有效实体。
+///
+/// 返回:
+/// - 未返回实体时原样返回 `base`；
+/// - 基线 JSON 非法或不是对象时原样返回 `base`（不猜测、不重建）；
+/// - 其余情况在保留原有键的前提下写入 `entities` 分类对象。
+fn merge_context_entities(base: Option<&str>, entities: Option<&EntitySlots>) -> Option<String> {
+    let Some(slots) = entities else {
+        return base.map(str::to_string);
+    };
+    let mut root = match base {
+        None => serde_json::Map::new(),
+        Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => return Some(text.to_string()),
+        },
+    };
+    let mut payload = serde_json::Map::new();
+    for (key, items) in [
+        ("persons", &slots.persons),
+        ("works", &slots.works),
+        ("numbers", &slots.numbers),
+    ] {
+        let values = items
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect();
+        payload.insert(key.to_string(), serde_json::Value::Array(values));
+    }
+    root.insert("entities".to_string(), serde_json::Value::Object(payload));
+    Some(serde_json::Value::Object(root).to_string())
+}
+
+// =========================================================
 // 写回辅助
 // =========================================================
 
@@ -485,6 +590,7 @@ fn recover_summary_fields(raw: &str) -> Option<L1SummaryResponse> {
         situation_strength: extract_json_number(raw, "situation_strength")
             .and_then(|value| i32::try_from(value as i64).ok()),
         evidence_notes: None,
+        entities: None,
         continuation: extract_json_string(raw, "continuation"),
     })
 }
@@ -528,31 +634,6 @@ fn extract_json_number(raw: &str, key: &str) -> Option<f64> {
         .unwrap_or(rest.len());
     rest[..end].parse().ok()
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 缺逗号的响应仍能按字段抽出摘要与数值。
-    #[test]
-    fn recovers_fields_without_commas() {
-        let raw = r#"{"summary": "测试摘要"
-"keywords": "甲, 乙"
-"valence": "0.5"
-"salience": 0.75
-"situation_strength": 4}"#;
-        let parsed = recover_summary_fields(raw).expect("应能抽取字段");
-        assert_eq!(parsed.summary.as_deref(), Some("测试摘要"));
-        assert_eq!(parsed.keywords.as_deref(), Some("甲, 乙"));
-        assert_eq!(parsed.valence, Some(0.5));
-        assert_eq!(parsed.salience, Some(0.75));
-        assert_eq!(parsed.situation_strength, Some(4));
-        assert!(parsed.evidence_notes.is_none());
-    }
-
-    /// 缺少 summary 时不降级。
-    #[test]
-    fn rejects_without_summary() {
-        assert!(recover_summary_fields(r#"{"keywords": "甲"}"#).is_none());
-        assert!(recover_summary_fields(r#"{"summary": "  "}"#).is_none());
-    }
-}
+mod tests;

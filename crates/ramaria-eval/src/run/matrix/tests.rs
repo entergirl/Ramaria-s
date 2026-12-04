@@ -409,24 +409,49 @@ model = "cloud-b"
 /// 矩阵文件不允许声明 oracle 管线：它只能由 eval oracle 生成。
 #[test]
 fn load_rejects_oracle_pipeline() {
-    let dir = temp_dir("oracle");
-    let error = load_text(
-        &dir,
-        &toml_with("[\"u1-m1\"]", "[\"oracle-l1\"]", "[400]", ""),
-    )
-    .expect_err("oracle 管线应被拒绝");
-    assert!(
-        matches!(&error, RamariaError::Validation { .. }),
-        "应为 Validation，实际 {error:?}"
-    );
-    assert!(
-        error.to_string().contains("oracle-l1"),
-        "文案应指明管线，实际 {error}"
-    );
-    cleanup(&dir);
+    for name in [
+        "oracle-l1",
+        "oracle-l1+evidence",
+        "oracle-raw-1600",
+        "oracle-raw-full",
+    ] {
+        let dir = temp_dir("oracle");
+        let error = load_text(
+            &dir,
+            &toml_with("[\"u1-m1\"]", &format!("[\"{name}\"]"), "[400]", ""),
+        )
+        .expect_err("oracle 管线应被拒绝");
+        assert!(
+            matches!(&error, RamariaError::Validation { .. }),
+            "应为 Validation，实际 {error:?}"
+        );
+        assert!(
+            error.to_string().contains(name),
+            "文案应指明管线，实际 {error}"
+        );
+        cleanup(&dir);
+    }
 }
 
-/// 九种管线的稳定标识、序列化与反序列化一致。
+/// oracle 管线名可解析，且拒绝非 oracle 名称。
+#[test]
+fn parse_oracle_accepts_four_variants() {
+    for (raw, expected) in [
+        ("oracle-l1", Pipeline::OracleL1),
+        (" oracle-l1+evidence ", Pipeline::OracleL1Evidence),
+        ("oracle-raw-1600", Pipeline::OracleRaw1600),
+        ("oracle-raw-full", Pipeline::OracleRawFull),
+    ] {
+        assert_eq!(Pipeline::parse_oracle(raw).expect("应可解析"), expected);
+    }
+    let error = Pipeline::parse_oracle("layered").expect_err("非 oracle 名称应被拒绝");
+    assert!(
+        error.to_string().contains("oracle-l1+evidence"),
+        "文案应列出可选值，实际 {error}"
+    );
+}
+
+/// 十二种管线的稳定标识、序列化与反序列化一致。
 #[test]
 fn pipeline_ids_roundtrip() {
     for (pipeline, id, _) in pipeline_cases() {
@@ -438,7 +463,7 @@ fn pipeline_ids_roundtrip() {
     }
 }
 
-/// 九种管线的掩码逐字段匹配变体语义。
+/// 十二种管线的掩码逐字段匹配变体语义。
 #[test]
 fn pipeline_masks_match_variants() {
     for (pipeline, id, expected) in pipeline_cases() {
@@ -465,7 +490,7 @@ fn mask_flags(mask: EvalInjectionMask) -> [bool; 9] {
     ]
 }
 
-fn pipeline_cases() -> [(Pipeline, &'static str, [bool; 9]); 9] {
+fn pipeline_cases() -> [(Pipeline, &'static str, [bool; 9]); 12] {
     [
         (Pipeline::B0, "b0", [false; 9]),
         (Pipeline::Layered, "layered", [true; 9]),
@@ -496,6 +521,9 @@ fn pipeline_cases() -> [(Pipeline, &'static str, [bool; 9]); 9] {
         ),
         (Pipeline::FullContext, "full-context", [false; 9]),
         (Pipeline::OracleL1, "oracle-l1", [false; 9]),
+        (Pipeline::OracleL1Evidence, "oracle-l1+evidence", [false; 9]),
+        (Pipeline::OracleRaw1600, "oracle-raw-1600", [false; 9]),
+        (Pipeline::OracleRawFull, "oracle-raw-full", [false; 9]),
     ]
 }
 

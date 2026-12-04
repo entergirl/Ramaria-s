@@ -574,6 +574,7 @@ fn browse_and_keyword_views_serde_roundtrip() {
         atmosphere: Some("专注".to_string()),
         time_period: Some("夜间".to_string()),
         context_json: None,
+        evidence_notes: Vec::new(),
         valence: 0.2,
         salience: 0.7,
         persona_uid: Some("char-0001".to_string()),

@@ -546,6 +546,29 @@ fn personality_trait_serde_roundtrip() {
     assert_eq!(back.id, 3);
 }
 
+#[test]
+fn personality_trait_history_serde_roundtrip() {
+    let entry = PersonalityTraitHistory {
+        id: 9,
+        persona_uid: "user-0001".into(),
+        trait_id: 3,
+        action: TraitHistoryAction::Deprecate,
+        layer: TraitLayer::Accent,
+        category: None,
+        trait_label: "健谈".into(),
+        status: TraitStatus::Deprecated,
+        confidence: 0.42,
+        evidence_delta: 0.0,
+        created_at: 1_700_000_000_000,
+    };
+    let json = serde_json::to_string(&entry).unwrap();
+    let back: PersonalityTraitHistory = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.action, TraitHistoryAction::Deprecate);
+    assert_eq!(back.category, None);
+    assert_eq!(back.trait_id, 3);
+    assert_eq!(back.confidence, 0.42);
+}
+
 // ---- BackendConfig / PrivacyConsent ----
 
 #[test]

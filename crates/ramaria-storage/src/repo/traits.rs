@@ -9,7 +9,8 @@ use crate::repo::StorageResultExt;
 use crate::repo::parse_uuid_optional;
 use ramaria_core::error::RamariaResult;
 use ramaria_core::types::{
-    EvidenceDirection, PersonalityTrait, TraitEvidence, TraitLayer, TraitSource, TraitStatus,
+    EvidenceDirection, PersonalityTrait, PersonalityTraitHistory, TraitEvidence,
+    TraitHistoryAction, TraitLayer, TraitSource, TraitStatus,
 };
 use sqlx::SqlitePool;
 
@@ -32,6 +33,12 @@ parse_enum_fallback!(
     "active"     => Active,
     "deprecated" => Deprecated,
     "historical" => Historical,
+);
+parse_enum_fallback!(
+    parse_history_action, TraitHistoryAction, TraitHistoryAction::Add, "personality_trait_history", "action",
+    "add"       => Add,
+    "update"    => Update,
+    "deprecate" => Deprecate,
 );
 parse_enum_fallback!(
     parse_evidence_dir, EvidenceDirection, EvidenceDirection::Support, "trait_evidence", "direction",
@@ -254,6 +261,86 @@ pub async fn list_evidence_by_trait(
             decay: r.decay,
             created_at: r.created_at,
             occurred_at: r.occurred_at,
+        })
+        .collect())
+}
+
+// =========================================================
+// 画像变更历史（personality_trait_history，只追加）
+// =========================================================
+
+/// 追加一条画像变更历史。
+///
+/// 参数:
+/// - `h`: 历史条目；`id` 由数据库回填，调用方传入 0。
+///
+/// 返回:
+/// - 新行 INTEGER 主键。
+pub async fn append_history(pool: &SqlitePool, h: &PersonalityTraitHistory) -> RamariaResult<i64> {
+    sqlx::query_scalar::<_, i64>(
+        "INSERT INTO personality_trait_history
+         (persona_uid, trait_id, action, layer, category, trait, status,
+          confidence, evidence_delta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(&h.persona_uid)
+    .bind(h.trait_id)
+    .bind(h.action.as_str())
+    .bind(h.layer.as_str())
+    .bind(&h.category)
+    .bind(&h.trait_label)
+    .bind(h.status.as_str())
+    .bind(h.confidence)
+    .bind(h.evidence_delta)
+    .bind(h.created_at)
+    .fetch_one(pool)
+    .await
+    .storage_err("保存画像历史失败")
+}
+
+/// 按人格读取画像变更历史（时间倒序，同一时间按写入顺序倒序）。
+pub async fn list_history_by_persona(
+    pool: &SqlitePool,
+    persona_uid: &str,
+) -> RamariaResult<Vec<PersonalityTraitHistory>> {
+    #[derive(sqlx::FromRow)]
+    struct HistoryRow {
+        id: i64,
+        persona_uid: String,
+        trait_id: i64,
+        action: String,
+        layer: String,
+        category: Option<String>,
+        trait_label: String,
+        status: String,
+        confidence: f64,
+        evidence_delta: f64,
+        created_at: i64,
+    }
+    let rows = sqlx::query_as::<_, HistoryRow>(
+        "SELECT id, persona_uid, trait_id, action, layer, category, trait AS trait_label,
+         status, confidence, evidence_delta, created_at
+         FROM personality_trait_history WHERE persona_uid = ?
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(persona_uid)
+    .fetch_all(pool)
+    .await
+    .storage_err("查询画像历史失败")?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PersonalityTraitHistory {
+            id: r.id,
+            persona_uid: r.persona_uid,
+            trait_id: r.trait_id,
+            action: parse_history_action(&r.action),
+            layer: parse_layer(&r.layer),
+            category: r.category,
+            trait_label: r.trait_label,
+            status: parse_trait_status(&r.status),
+            confidence: r.confidence,
+            evidence_delta: r.evidence_delta,
+            created_at: r.created_at,
         })
         .collect())
 }

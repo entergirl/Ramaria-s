@@ -338,3 +338,57 @@ async fn assign_persona_uid_batch_chunking() {
         .expect("查询应成功");
     assert_eq!(bound.len(), 250, "归属后目标 persona 应有 250 条");
 }
+
+// =========================================================
+// context_json：实体槽位与旧行兼容
+// =========================================================
+
+/// 实体槽位写入 context_json 后原样往返（新格式读写一致）。
+#[tokio::test]
+async fn context_json_entities_roundtrip() {
+    let pool = database::init_test_pool().await.unwrap();
+    let session_id = setup_fixture(&pool).await;
+    let mut l1 = make_l1_with_slots(session_id);
+    let context = r#"{"chat_partners":["user-0001"],"entities":{"persons":["小林"],"works":["《牡丹图》"],"numbers":["3 月 8 日"]}}"#;
+    l1.context_json = Some(context.to_string());
+
+    save(&pool, &l1).await.expect("save 应成功");
+    let got = get(&pool, l1.id)
+        .await
+        .expect("get 应成功")
+        .expect("应存在");
+    assert_eq!(
+        got.context_json.as_deref(),
+        Some(context),
+        "实体槽位应逐字符往返"
+    );
+}
+
+/// 旧行兼容：只有 chat_partners 的旧格式读回不改写；NULL 保持 NULL。
+#[tokio::test]
+async fn context_json_legacy_rows_roundtrip_unchanged() {
+    let pool = database::init_test_pool().await.unwrap();
+    let session_id = setup_fixture(&pool).await;
+
+    let legacy_context = r#"{"chat_partners":["user-0001"]}"#;
+    let mut legacy = make_l1_with_slots(session_id);
+    legacy.id = Uuid::new_v4();
+    legacy.context_json = Some(legacy_context.to_string());
+    save(&pool, &legacy).await.expect("save 应成功");
+
+    let mut empty = make_l1_with_slots(session_id);
+    empty.id = Uuid::new_v4();
+    save(&pool, &empty).await.expect("save 应成功");
+
+    let got_legacy = get(&pool, legacy.id).await.unwrap().expect("旧行应存在");
+    assert_eq!(
+        got_legacy.context_json.as_deref(),
+        Some(legacy_context),
+        "旧格式不得被读取路径改写"
+    );
+    let got_empty = get(&pool, empty.id).await.unwrap().expect("空行应存在");
+    assert_eq!(
+        got_empty.context_json, None,
+        "无 context_json 的行保持 NULL"
+    );
+}

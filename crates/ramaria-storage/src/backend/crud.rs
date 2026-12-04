@@ -14,8 +14,9 @@ use ramaria_core::traits::{ProactiveDeliveryPair, StoreCrud};
 use ramaria_core::types::{
     AttachmentStatus, ChannelBinding, ClusterSnapshot, EventBatchWrite, EventRelation, EventSource,
     MemoryEvent, MemoryL1, Message, MessageAttachment, Persona, PersonaEventAggregate,
-    PersonaExample, PersonaFact, PersonaStyleStats, PersonalityTrait, ProfileField, Session,
-    SessionMember, StickerAsset, TraitEvidence, TraitSource, TraitStatus, UttBlock,
+    PersonaExample, PersonaFact, PersonaStyleStats, PersonalityTrait, PersonalityTraitHistory,
+    ProfileField, Session, SessionMember, StickerAsset, TraitEvidence, TraitSource, TraitStatus,
+    UttBlock,
 };
 use uuid::Uuid;
 
@@ -643,6 +644,9 @@ impl StoreCrud for SqliteStorage {
     }
     async fn update_trait_source(&self, id: i64, source: TraitSource) -> RamariaResult<()> {
         repo::traits::update_source(&self.pool, id, source).await
+    }
+    async fn append_trait_history(&self, entry: &PersonalityTraitHistory) -> RamariaResult<i64> {
+        repo::traits::append_history(&self.pool, entry).await
     }
 
     async fn save_evidence(&self, e: &TraitEvidence) -> RamariaResult<i64> {

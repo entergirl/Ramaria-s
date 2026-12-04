@@ -23,7 +23,7 @@ use crate::measure::elapsed_ms;
 
 use super::control::{ConditionPlan, RunControl, RunEvent, RunStarted};
 use super::item::{self, ConditionLine, RunItemRecord};
-use super::matrix::{Condition, Pipeline, RunMatrix};
+use super::matrix::{Condition, RunMatrix};
 use super::oracle_context::OracleCache;
 use super::pipeline::{ConditionRun, ItemSink, run_condition};
 use super::plan::{BaselineTier, RunItem, plan_items};
@@ -363,7 +363,7 @@ pub(crate) async fn execute(
         );
 
         // 预置上下文条件不经过召回：不重建索引，省去一次全库构建，也不让嵌入缺失拖垮条件。
-        let index_status = if condition.pipeline == Pipeline::OracleL1 {
+        let index_status = if condition.pipeline.is_oracle() {
             engine.index_status().status.as_str().to_string()
         } else {
             match engine.rebuild_index().await {

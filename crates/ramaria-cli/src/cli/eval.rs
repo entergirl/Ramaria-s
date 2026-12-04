@@ -138,9 +138,28 @@ pub(crate) enum EvalCmd {
         /// 被引用的运行 id（也可以是运行根目录路径）
         run_id: String,
 
-        /// 产物输出路径（缺省为被引用运行根下的 oracle）
+        /// oracle 管线（oracle-l1 / oracle-l1+evidence / oracle-raw-1600 / oracle-raw-full）
+        #[arg(long, default_value = "oracle-l1")]
+        pipeline: String,
+
+        /// 产物输出路径（缺省为被引用运行根下对应子目录）
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+
+    /// 重算并冻结可答题集
+    Freeze {
+        /// 被引用的运行 id（可重复）
+        #[arg(long = "run", required = true)]
+        runs: Vec<String>,
+
+        /// 输出目录（缺省 .eval/frozen）
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// 只核对既有冻结文件，不写盘
+        #[arg(long)]
+        check: bool,
     },
 
     /// 对两次已判分运行做逐题配对比较

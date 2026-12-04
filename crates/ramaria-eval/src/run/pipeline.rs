@@ -72,12 +72,13 @@ pub(super) fn concurrency_from_env() -> usize {
 /// - `pipeline`: 该条件的注入管线。
 ///
 /// 返回:
-/// - oracle-l1 恒为 1：索引缓存按题目路径独占，首建成本也不随并发下降；
+/// - oracle 四档恒为 1：索引缓存按题目路径独占，首建成本也不随并发下降；
 /// - 其余管线取环境变量配置值。
 pub(super) fn concurrency_for(pipeline: Pipeline) -> usize {
-    match pipeline {
-        Pipeline::OracleL1 => 1,
-        _ => concurrency_from_env(),
+    if pipeline.is_oracle() {
+        1
+    } else {
+        concurrency_from_env()
     }
 }
 
@@ -350,9 +351,10 @@ pub(super) async fn run_condition(
 ) -> RamariaResult<()> {
     let concurrency = concurrency_for(run.condition.pipeline);
     if concurrency <= 1 {
-        let mut context = match run.condition.pipeline {
-            Pipeline::OracleL1 => run.context(Some(oracle)),
-            _ => run.context(None),
+        let mut context = if run.condition.pipeline.is_oracle() {
+            run.context(Some(oracle))
+        } else {
+            run.context(None)
         };
         for (_, item) in &jobs {
             if control.is_cancelled() {

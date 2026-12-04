@@ -395,6 +395,50 @@ fn section_budget_oracle(output: &mut String, artifact: &ReportArtifact) {
         }
     }
 
+    let noise_rows: Vec<_> = artifact
+        .comparisons
+        .iter()
+        .filter(|row| row.id.contains("/noise-floor-"))
+        .collect();
+    let _ = writeln!(
+        output,
+        "
+### 噪声地板
+"
+    );
+    if noise_rows.is_empty() {
+        let _ = writeln!(
+            output,
+            "未采集（缺少同档同预算的 l1-l2 与 l1-l2-l3 条件）。"
+        );
+    } else {
+        let _ = writeln!(
+            output,
+            "| 比较 | n | 均值差（l1-l2 - l1-l2-l3） | 95% CI | p_adj | 显著 |"
+        );
+        let _ = writeln!(output, "|---|---|---|---|---|---|");
+        for row in noise_rows {
+            let interval = match (row.ci_low, row.ci_high) {
+                (Some(low), Some(high)) => format!(
+                    "[{}, {}]",
+                    format::fixed(Some(low), 3),
+                    format::fixed(Some(high), 3)
+                ),
+                _ => "-".to_string(),
+            };
+            let _ = writeln!(
+                output,
+                "| {} | {} | {} | {} | {} | {} |",
+                row.id,
+                row.n_pairs,
+                format::delta(row.mean_diff),
+                interval,
+                format::p_value(row.p_adjusted),
+                if row.significant { "是" } else { "否" }
+            );
+        }
+    }
+
     let oracle_rows: Vec<_> = artifact
         .comparisons
         .iter()

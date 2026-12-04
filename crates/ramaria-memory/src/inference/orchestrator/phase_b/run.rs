@@ -10,7 +10,10 @@
 use ramaria_core::{
     RamariaResult,
     traits::{LlmProvider, StorageBackend},
-    types::{TraitSource, TraitStatus},
+    types::{
+        PersonalityTrait, PersonalityTraitHistory, TraitHistoryAction, TraitSource, TraitStatus,
+        now_ms,
+    },
 };
 use tracing::{debug, error, info, warn};
 
@@ -210,6 +213,10 @@ pub async fn run_phase_b_inference(
         .map(|t| t.id)
         .collect();
 
+    // 旧 trait 快照：更新与废弃写历史时取旧证据量 / 置信度
+    let old_by_id: std::collections::HashMap<i64, &PersonalityTrait> =
+        old_traits.iter().map(|t| (t.id, t)).collect();
+
     // 4a. 新增 trait
     for mut t in post_result.to_add {
         t.persona_uid = persona_owned.clone();
@@ -230,6 +237,23 @@ pub async fn run_phase_b_inference(
             Ok(id) => {
                 traits_saved += 1;
                 active_trait_ids.push(id);
+                record_trait_history(
+                    storage,
+                    PersonalityTraitHistory {
+                        id: 0,
+                        persona_uid: persona_owned.clone(),
+                        trait_id: id,
+                        action: TraitHistoryAction::Add,
+                        layer: t.layer,
+                        category: history_category(stats, &t.trait_label),
+                        trait_label: t.trait_label.clone(),
+                        status: t.status,
+                        confidence: t.confidence,
+                        evidence_delta: t.evidence,
+                        created_at: now_ms(),
+                    },
+                )
+                .await;
                 debug!(
                     persona_uid = %persona_owned,
                     trait_label = %t.trait_label,
@@ -264,12 +288,31 @@ pub async fn run_phase_b_inference(
         updated_trait.source = TraitSource::Inferred;
         updated_trait.status = TraitStatus::Active;
 
+        let old = old_by_id.get(&old_id).copied();
         match storage.save_trait(&updated_trait).await {
-            Ok(_) => {
+            Ok(saved_id) => {
                 traits_updated += 1;
                 if !active_trait_ids.contains(&old_id) {
                     active_trait_ids.push(old_id);
                 }
+                record_trait_history(
+                    storage,
+                    PersonalityTraitHistory {
+                        id: 0,
+                        persona_uid: persona_owned.clone(),
+                        trait_id: saved_id,
+                        action: TraitHistoryAction::Update,
+                        layer: updated_trait.layer,
+                        category: history_category(stats, &updated_trait.trait_label),
+                        trait_label: updated_trait.trait_label.clone(),
+                        status: updated_trait.status,
+                        confidence: updated_trait.confidence,
+                        evidence_delta: updated_trait.evidence
+                            - old.map(|trait_row| trait_row.evidence).unwrap_or(0.0),
+                        created_at: now_ms(),
+                    },
+                )
+                .await;
                 debug!(
                     persona_uid = %persona_owned,
                     trait_label = %updated_trait.trait_label,
@@ -298,6 +341,7 @@ pub async fn run_phase_b_inference(
             );
             continue;
         }
+        let old = old_by_id.get(&old_id).copied();
         match storage
             .update_trait_status(old_id, TraitStatus::Deprecated)
             .await
@@ -305,6 +349,25 @@ pub async fn run_phase_b_inference(
             Ok(_) => {
                 traits_deprecated += 1;
                 active_trait_ids.retain(|&id| id != old_id);
+                if let Some(old) = old {
+                    record_trait_history(
+                        storage,
+                        PersonalityTraitHistory {
+                            id: 0,
+                            persona_uid: persona_owned.clone(),
+                            trait_id: old_id,
+                            action: TraitHistoryAction::Deprecate,
+                            layer: old.layer,
+                            category: history_category(stats, &old.trait_label),
+                            trait_label: old.trait_label.clone(),
+                            status: TraitStatus::Deprecated,
+                            confidence: old.confidence,
+                            evidence_delta: 0.0,
+                            created_at: now_ms(),
+                        },
+                    )
+                    .await;
+                }
                 debug!(
                     persona_uid = %persona_owned,
                     old_id,
@@ -339,4 +402,33 @@ pub async fn run_phase_b_inference(
         trait_ids: active_trait_ids,
         traits: result.traits,
     })
+}
+
+// =========================================================
+// 画像历史
+// =========================================================
+
+/// 按标签前缀匹配 Phase A 统计的领域分类（与 trait 转换阶段的分类口径一致）。
+///
+/// 返回:
+/// - 命中的分类名；无命中返回 `None`（历史行 category 留空）。
+fn history_category(stats: &StatsSummary, label: &str) -> Option<String> {
+    stats
+        .categories
+        .iter()
+        .find(|category| !category.category.is_empty() && label.starts_with(&category.category))
+        .map(|category| category.category.clone())
+}
+
+/// 追加一条画像历史；失败只告警，不阻塞画像落库。
+async fn record_trait_history(storage: &dyn StorageBackend, entry: PersonalityTraitHistory) {
+    if let Err(error) = storage.append_trait_history(&entry).await {
+        warn!(
+            persona_uid = %entry.persona_uid,
+            trait_id = entry.trait_id,
+            action = entry.action.as_str(),
+            error = %error,
+            "Phase B: 画像历史写入失败（跳过）"
+        );
+    }
 }

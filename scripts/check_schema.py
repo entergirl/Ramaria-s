@@ -25,7 +25,7 @@ from typing import Dict, List, Tuple
 
 MIGRATION_GLOB = "*.sql"
 CONTRACT_BASELINE = Path("scripts/contract-baseline.json")
-EXPECTED_VERSION = "4"
+EXPECTED_VERSION = "5"
 EXPECTED_REL = Path("scripts/schema/expected.sql")
 
 

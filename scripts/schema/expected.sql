@@ -1,7 +1,7 @@
 -- Ramaria schema 快照（自动生成，请勿手改）
 -- 生成命令: python scripts/check_schema.py --update
 -- migration: 20261029_v3.1_schema.sql
--- 统计: 表 29 / 列 261 / 显式索引 45 / 外键 28 / schema_version=4
+-- 统计: 表 30 / 列 272 / 显式索引 47 / 外键 29 / schema_version=5
 
 -- table: backend_config
 CREATE TABLE backend_config (
@@ -262,6 +262,21 @@ CREATE TABLE persona_style_stats (
     updated_at       INTEGER NOT NULL             -- 更新时间（Unix 毫秒）
 )
 
+-- table: personality_trait_history
+CREATE TABLE personality_trait_history (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    persona_uid    TEXT NOT NULL REFERENCES personas(uid),
+    trait_id       INTEGER NOT NULL,   -- 软引用 personality_traits.id（只追加，不随行删除级联）
+    action         TEXT NOT NULL,      -- add / update / deprecate
+    layer          TEXT NOT NULL,      -- base / primary / accent
+    category       TEXT,               -- 领域分类；写入点无法判定时为 NULL
+    trait          TEXT NOT NULL,      -- 标签词
+    status         TEXT NOT NULL,      -- active / deprecated / historical
+    confidence     REAL NOT NULL DEFAULT 0.0,
+    evidence_delta REAL NOT NULL DEFAULT 0.0,
+    created_at     INTEGER NOT NULL
+)
+
 -- table: personality_traits
 CREATE TABLE personality_traits (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -510,6 +525,12 @@ CREATE INDEX idx_trait_evidence_event ON trait_evidence(event_id)
 
 -- index: idx_trait_evidence_trait
 CREATE INDEX idx_trait_evidence_trait ON trait_evidence(trait_id)
+
+-- index: idx_trait_history_trait
+CREATE INDEX idx_trait_history_trait ON personality_trait_history(trait_id)
+
+-- index: idx_trait_history_uid_time
+CREATE INDEX idx_trait_history_uid_time ON personality_trait_history(persona_uid, created_at)
 
 -- index: idx_utt_blocks_created_at
 CREATE INDEX idx_utt_blocks_created_at ON utt_blocks(created_at)

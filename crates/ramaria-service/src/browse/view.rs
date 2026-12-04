@@ -64,6 +64,7 @@ pub(super) fn l1_view(m: &MemoryL1) -> L1MemoryView {
         atmosphere: m.atmosphere.clone(),
         time_period: m.time_period.clone(),
         context_json: m.context_json.clone(),
+        evidence_notes: m.evidence_notes.clone().unwrap_or_default(),
         valence: m.valence,
         salience: m.salience,
         persona_uid: m.persona_uid.clone(),

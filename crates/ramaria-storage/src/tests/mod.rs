@@ -17,8 +17,8 @@ use ramaria_core::traits::{
 use ramaria_core::types::{
     EventBatchWrite, EventRelation, EventRelationKind, EvidenceDirection, FactSource, MemoryEvent,
     MemoryL1, Message, MessageRole, MessageSource, Persona, PersonaFact, PersonaKind,
-    PersonalityTrait, PrivacyConsent, TraitEvidence, TraitLayer, TraitSource, TraitStatus,
-    UttBlock, now_ms,
+    PersonalityTrait, PersonalityTraitHistory, PrivacyConsent, TraitEvidence, TraitHistoryAction,
+    TraitLayer, TraitSource, TraitStatus, UttBlock, now_ms,
 };
 use uuid::Uuid;
 

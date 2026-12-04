@@ -38,6 +38,9 @@ pub(super) struct L1SummaryResponse {
     /// 证据线索列表（宽容解析：对象数组 / 旧字符串数组 / 缺失）
     #[serde(default, deserialize_with = "deserialize_evidence_notes")]
     pub(super) evidence_notes: Option<Vec<EvidenceNote>>,
+    /// 实体槽位（宽容解析：非对象 / 缺分类 / 非字符串元素均按未生成处理）
+    #[serde(default)]
+    pub(super) entities: Option<serde_json::Value>,
     /// 相对上一块的话题延续关系（v1.5 B2）：延续/转折/无关。
     /// 无上一块时 prompt 不含该字段，LLM 不会输出 → None。
     #[serde(default)]

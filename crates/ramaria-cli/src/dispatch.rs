@@ -72,9 +72,23 @@ pub(crate) fn eval_command(args: &EvalArgs) -> Option<EvalCommand> {
             compare: compare.clone(),
             output: output.clone(),
         },
-        EvalCmd::Oracle { run_id, output } => EvalCommand::Oracle {
+        EvalCmd::Oracle {
+            run_id,
+            pipeline,
+            output,
+        } => EvalCommand::Oracle {
             run_id: run_id.clone(),
+            pipeline: pipeline.clone(),
             output: output.clone(),
+        },
+        EvalCmd::Freeze {
+            runs,
+            output,
+            check,
+        } => EvalCommand::Freeze {
+            runs: runs.clone(),
+            output: output.clone(),
+            check: *check,
         },
         EvalCmd::Compare {
             left,

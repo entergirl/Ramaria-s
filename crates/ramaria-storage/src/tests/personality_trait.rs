@@ -197,3 +197,93 @@ async fn update_trait_source_rewrites_source_only() {
         "改写后 updated_at 应为当前时刻（不早于原值）"
     );
 }
+
+// =========================================================
+// 画像历史
+// =========================================================
+
+/// 画像历史往返：三类动作按时间倒序读回，分类可空、证据增量与人格隔离保持。
+#[tokio::test]
+async fn trait_history_roundtrip() {
+    let storage = setup().await;
+    for uid in ["user-0001", "user-0002"] {
+        let persona = Persona::new(uid.into(), uid.into(), PersonaKind::User, 1, "local".into());
+        storage.create_persona(&persona).await.unwrap();
+    }
+
+    let pt = PersonalityTrait::new(
+        "user-0001".into(),
+        TraitLayer::Base,
+        "温和".into(),
+        "待人温和".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    let pt_id = storage.save_trait(&pt).await.unwrap();
+
+    let added = PersonalityTraitHistory {
+        id: 0,
+        persona_uid: "user-0001".into(),
+        trait_id: pt_id,
+        action: TraitHistoryAction::Add,
+        layer: TraitLayer::Base,
+        category: Some("工作".into()),
+        trait_label: "温和".into(),
+        status: TraitStatus::Active,
+        confidence: 0.6,
+        evidence_delta: 1.0,
+        created_at: 1_000,
+    };
+    assert!(
+        storage.append_trait_history(&added).await.unwrap() > 0,
+        "新增历史应回填主键"
+    );
+
+    storage
+        .append_trait_history(&PersonalityTraitHistory {
+            action: TraitHistoryAction::Update,
+            category: None,
+            confidence: 0.8,
+            evidence_delta: 2.0,
+            created_at: 2_000,
+            ..added.clone()
+        })
+        .await
+        .unwrap();
+    storage
+        .append_trait_history(&PersonalityTraitHistory {
+            action: TraitHistoryAction::Deprecate,
+            category: None,
+            status: TraitStatus::Deprecated,
+            evidence_delta: 0.0,
+            created_at: 3_000,
+            ..added.clone()
+        })
+        .await
+        .unwrap();
+
+    // 另一人格的历史不进入目标人格的读取结果
+    storage
+        .append_trait_history(&PersonalityTraitHistory {
+            persona_uid: "user-0002".into(),
+            trait_id: 99,
+            ..added.clone()
+        })
+        .await
+        .unwrap();
+
+    let rows = repo::traits::list_history_by_persona(&storage.pool, "user-0001")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3, "只返回目标人格的历史");
+    assert_eq!(rows[0].action, TraitHistoryAction::Deprecate, "按时间倒序");
+    assert_eq!(rows[1].action, TraitHistoryAction::Update);
+    assert_eq!(rows[2].action, TraitHistoryAction::Add);
+    assert_eq!(rows[2].category.as_deref(), Some("工作"));
+    assert_eq!(rows[1].category, None, "无法判定的分类保持 NULL");
+    assert_eq!(rows[1].confidence, 0.8);
+    assert_eq!(rows[1].evidence_delta, 2.0);
+    assert_eq!(rows[0].status, TraitStatus::Deprecated);
+    assert_eq!(rows[0].trait_id, pt_id);
+    assert!(rows.iter().all(|row| row.persona_uid == "user-0001"));
+}

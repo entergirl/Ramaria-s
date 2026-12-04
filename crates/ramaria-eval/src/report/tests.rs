@@ -664,3 +664,62 @@ fn budget_fixture(tag: &str, improve: bool) -> (PathBuf, PathBuf) {
     }
     (dir, primary)
 }
+
+// =========================================================
+// 噪声地板
+// =========================================================
+
+/// 同档同预算的 l1-l2 与 l1-l2-l3 产出噪声地板行，含 95% CI 与 markdown 小节。
+#[test]
+fn noise_floor_row_is_reported() {
+    let dir = fixtures::temp_dir("noise-floor");
+    let primary = dir.join("main");
+    fixtures::write_run(
+        &primary,
+        &RunSpec {
+            run_id: "fixture-noise",
+            judge: true,
+            question_sample: Some(30),
+            conditions: vec![
+                ConditionSpec {
+                    tier: "u1-y1",
+                    pipeline: "layered",
+                    budget: 800,
+                    ratios: constant(0.5, 30),
+                },
+                ConditionSpec {
+                    tier: "u1-y1",
+                    pipeline: "l1-l2",
+                    budget: 800,
+                    ratios: alternating(0.4, 0.6, 30),
+                },
+                ConditionSpec {
+                    tier: "u1-y1",
+                    pipeline: "l1-l2-l3",
+                    budget: 800,
+                    ratios: alternating(0.4, 0.6, 30),
+                },
+            ],
+            with_score: true,
+            usage: false,
+        },
+    );
+
+    let outcome = run(&dir, &options(&primary)).expect("报告应生成");
+    let row = outcome
+        .artifact
+        .comparisons
+        .iter()
+        .find(|row| row.id == "u1-y1/noise-floor-l1-l2-vs-l1-l2-l3")
+        .expect("应有噪声地板比较");
+    assert_eq!(row.n_pairs, 30);
+    assert_eq!(row.mean_diff, Some(0.0));
+    assert!(
+        row.ci_low.is_some() && row.ci_high.is_some(),
+        "应输出 95% CI"
+    );
+
+    let markdown = std::fs::read_to_string(&outcome.markdown).expect("报告 markdown 应可读");
+    assert!(markdown.contains("### 噪声地板"));
+    assert!(markdown.contains("u1-y1/noise-floor-l1-l2-vs-l1-l2-l3"));
+}

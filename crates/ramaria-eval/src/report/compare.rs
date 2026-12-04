@@ -3,7 +3,7 @@
 //! 设计特点:
 //! - 条件池以 (档位, 管线, 预算) 为键，同一键只取最先装载的运行，避免重复计数
 //! - 只有两侧都产出有效 rubric 分的题参与配对，差值方向固定为 left - right
-//! - 比较集固定：逐档消融、oracle 对照、预算轴；条件不存在时不凭空补零
+//! - 比较集固定：逐档消融、oracle 对照、噪声地板、预算轴；条件不存在时不凭空补零
 //! - BH-FDR 跨全部比较一次校正，显著线为 p_adj < 0.05 且 95% CI 不含 0；d_z 只作效应量输出
 //! - 样本不足只记缺项并降级为不显著，不让统计失败阻断报告
 
@@ -126,6 +126,7 @@ pub(crate) fn build_comparisons(
     let mut rows = Vec::new();
     rows.extend(ablation_rows(&anchors, pool));
     rows.extend(oracle_rows(&anchors, oracle, pool, missing));
+    rows.extend(noise_floor_rows(&anchors, pool));
     if budget_axis {
         rows.extend(budget_rows(pool, missing));
     }
@@ -224,6 +225,30 @@ fn oracle_rows(
             )),
             None => {}
         }
+    }
+    rows
+}
+
+/// 噪声地板：同档同预算 `l1-l2` 相对 `l1-l2-l3` 的配对差。
+///
+/// 说明:
+/// - L3 无 `active` 条目时两条管线注入内容等价，差值即该设计的噪声估计；
+/// - 只在一侧缺失时不补零、不记缺项——噪声地板不是判定项，缺条件视为未采集。
+fn noise_floor_rows(anchors: &BTreeMap<String, u32>, pool: &Pool) -> Vec<ComparisonRow> {
+    let mut rows = Vec::new();
+    for (tier, budget) in anchors {
+        let Some(without_l3) = pool.get(&(tier.clone(), "l1-l2".to_string(), *budget)) else {
+            continue;
+        };
+        let Some(with_l3) = pool.get(&(tier.clone(), "l1-l2-l3".to_string(), *budget)) else {
+            continue;
+        };
+        rows.push(make_row(
+            format!("{tier}/noise-floor-l1-l2-vs-l1-l2-l3"),
+            tier.clone(),
+            without_l3,
+            with_l3,
+        ));
     }
     rows
 }

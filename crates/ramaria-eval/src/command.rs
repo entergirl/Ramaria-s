@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use ramaria_core::error::{RamariaError, RamariaResult};
 
 use crate::EvalContext;
+use crate::run::Pipeline;
 
 /// 评测子命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +68,19 @@ pub enum EvalCommand {
     Oracle {
         /// 被引用的运行 id（也可以是运行根目录路径）
         run_id: String,
-        /// 产物输出路径（缺省为被引用运行根下的 oracle）
+        /// oracle 管线名（四档之一，由评测层解析）
+        pipeline: String,
+        /// 产物输出路径（缺省为被引用运行根下对应子目录）
         output: Option<PathBuf>,
+    },
+    /// 重算并冻结可答题集
+    Freeze {
+        /// 被引用的运行 id（可重复）
+        runs: Vec<String>,
+        /// 输出目录（缺省 `.eval/frozen`）
+        output: Option<PathBuf>,
+        /// 只核对既有冻结文件，不写盘
+        check: bool,
     },
     /// 对两次已判分运行做逐题配对比较
     Compare {
@@ -93,6 +105,7 @@ impl EvalCommand {
             Self::Score { .. } => "score",
             Self::Report { .. } => "report",
             Self::Oracle { .. } => "oracle",
+            Self::Freeze { .. } => "freeze",
             Self::Compare { .. } => "compare",
         }
     }
@@ -111,6 +124,7 @@ impl EvalCommand {
 /// - `run`：按矩阵批量运行，摘要写标准输出（已存在运行根则续跑）；
 /// - `score`：对已有运行结果判分，产物写运行根下 `score/`，摘要写标准输出；
 /// - `oracle`：以预置上下文复用被引用运行的矩阵跑一遍，摘要写标准输出；
+/// - `freeze`：从运行产物重算可答题集并落盘（或只核对既有文件），摘要写标准输出；
 /// - `compare`：对两次已判分运行做逐题配对比较，产物写输出目录（缺省左侧运行根下 `compare/`）；
 /// - 其余子命令：`Unsupported`（尚未实现）。
 pub async fn run(command: Option<EvalCommand>, context: EvalContext) -> RamariaResult<()> {
@@ -182,9 +196,32 @@ pub async fn run(command: Option<EvalCommand>, context: EvalContext) -> RamariaR
             print!("{}", outcome.render());
             Ok(())
         }
-        Some(EvalCommand::Oracle { run_id, output }) => {
-            let report = crate::oracle::run(&run_id, output).await?;
+        Some(EvalCommand::Oracle {
+            run_id,
+            pipeline,
+            output,
+        }) => {
+            let pipeline = Pipeline::parse_oracle(&pipeline)?;
+            let report = crate::oracle::run(&run_id, pipeline, output).await?;
             println!("{}", report.render());
+            Ok(())
+        }
+        Some(EvalCommand::Freeze {
+            runs,
+            output,
+            check,
+        }) => {
+            let cwd = std::env::current_dir()
+                .map_err(|error| RamariaError::io("读取当前工作目录失败", Some(error)))?;
+            let report = crate::run::freeze(
+                &cwd,
+                &crate::run::FreezeOptions {
+                    runs,
+                    output,
+                    check,
+                },
+            )?;
+            print!("{}", report.render());
             Ok(())
         }
         Some(EvalCommand::Compare {
@@ -331,9 +368,18 @@ mod tests {
             (
                 EvalCommand::Oracle {
                     run_id: "r".into(),
+                    pipeline: "oracle-l1".into(),
                     output: None,
                 },
                 "oracle",
+            ),
+            (
+                EvalCommand::Freeze {
+                    runs: vec!["r".into()],
+                    output: None,
+                    check: false,
+                },
+                "freeze",
             ),
             (
                 EvalCommand::Compare {

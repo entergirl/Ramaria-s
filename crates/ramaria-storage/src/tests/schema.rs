@@ -56,7 +56,7 @@ async fn baseline_schema_totals() {
     .fetch_all(pool)
     .await
     .expect("查询表清单应成功");
-    assert_eq!(tables.len(), 29, "表数应为 29");
+    assert_eq!(tables.len(), 30, "表数应为 30");
 
     let mut columns = 0usize;
     let mut foreign_keys = 0usize;
@@ -76,8 +76,8 @@ async fn baseline_schema_totals() {
         .expect("查询外键应成功");
         foreign_keys += fks.len();
     }
-    assert_eq!(columns, 261, "列数应为 261");
-    assert_eq!(foreign_keys, 28, "外键数应为 28");
+    assert_eq!(columns, 272, "列数应为 272");
+    assert_eq!(foreign_keys, 29, "外键数应为 29");
 
     let indexes: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
@@ -85,7 +85,7 @@ async fn baseline_schema_totals() {
     .fetch_all(pool)
     .await
     .expect("查询索引清单应成功");
-    assert_eq!(indexes.len(), 45, "显式索引数应为 45");
+    assert_eq!(indexes.len(), 47, "显式索引数应为 47");
 }
 
 /// 已删除对象不得出现在基线中。
@@ -259,7 +259,7 @@ async fn startup_gate_rejects_legacy_version_without_touching_file() {
         .expect_err("旧版本库应被拒绝");
     let msg = err.to_string();
     assert!(msg.contains("实际版本 3"), "错误应含实际版本: {msg}");
-    assert!(msg.contains("当前版本 4"), "错误应含当前版本: {msg}");
+    assert!(msg.contains("当前版本 5"), "错误应含当前版本: {msg}");
     assert!(msg.contains("备份后删除或改名"), "错误应含处置提示: {msg}");
 
     let after = std::fs::read(&db_path).expect("复读旧库失败");

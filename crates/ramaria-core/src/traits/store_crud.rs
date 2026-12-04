@@ -18,8 +18,8 @@ use crate::types::{
     AttachmentStatus, ChannelBinding, ClusterSnapshot, EventBatchWrite, EventRelation, EventSource,
     MemoryEvent, MemoryL1, Message, MessageAttachment, MessageKey, MessageRole, Persona,
     PersonaEventAggregate, PersonaExample, PersonaFact, PersonaStyleStats, PersonalityTrait,
-    ProfileField, Session, SessionMember, StickerAsset, TraitEvidence, TraitSource, TraitStatus,
-    UttBlock,
+    PersonalityTraitHistory, ProfileField, Session, SessionMember, StickerAsset, TraitEvidence,
+    TraitSource, TraitStatus, UttBlock,
 };
 
 // =========================================================
@@ -1502,6 +1502,17 @@ pub trait StoreCrud: Send + Sync {
     async fn update_trait_source(&self, _id: i64, _source: TraitSource) -> RamariaResult<()> {
         Err(crate::error::RamariaError::unsupported(
             "StoreCrud 未实现 update_trait_source",
+        ))
+    }
+    /// 追加一条画像变更历史（只追加，不更新既有行）。
+    ///
+    /// 返回:
+    /// - 新行 INTEGER 主键。
+    ///
+    /// 默认实现返回 `Unsupported`（存量 mock 无需实现即可编译；写入点按非致命降级）。
+    async fn append_trait_history(&self, _entry: &PersonalityTraitHistory) -> RamariaResult<i64> {
+        Err(crate::error::RamariaError::unsupported(
+            "StoreCrud 未实现 append_trait_history",
         ))
     }
 

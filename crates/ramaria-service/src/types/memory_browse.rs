@@ -34,6 +34,7 @@ pub struct L1BrowseRequest {
 ///
 /// 字段约定:
 /// - `keywords` / `atmosphere` / `time_period` / `context_json`: 摘要伴随字段（原始可能为空）。
+/// - `evidence_notes`: 结构化证据线索；缺失或旧行为空数组。
 /// - `valence` / `salience`: 情绪效价与情感显著性；`created_at`: 入库时间（Unix 毫秒）。
 /// - `occurred_at`: 发生时间（Unix 毫秒，有效值）——浏览时间基准。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +46,8 @@ pub struct L1MemoryView {
     pub atmosphere: Option<String>,
     pub time_period: Option<String>,
     pub context_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_notes: Vec<ramaria_core::types::EvidenceNote>,
     pub valence: f64,
     pub salience: f64,
     pub persona_uid: Option<String>,

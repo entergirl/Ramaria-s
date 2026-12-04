@@ -103,9 +103,11 @@ pub use memory::{
 pub use message::{Message, MessageKey, MessageRole, MessageSource};
 pub use persona_enum::{
     EvidenceDirection, FactSource, FactStatus, FactTier, PersonaKind, Presentation, ProfileField,
-    TraitLayer, TraitSource, TraitStatus,
+    TraitHistoryAction, TraitLayer, TraitSource, TraitStatus,
 };
-pub use persona_struct::{Persona, PersonaFact, PersonalityTrait, TraitEvidence};
+pub use persona_struct::{
+    Persona, PersonaFact, PersonalityTrait, PersonalityTraitHistory, TraitEvidence,
+};
 pub use session::{
     CHANNEL_LOCAL, CHANNEL_QQ, CHANNEL_TELEGRAM, MemberRole, Session, SessionMember,
     is_social_channel,

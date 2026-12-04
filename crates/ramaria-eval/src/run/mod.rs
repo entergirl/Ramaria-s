@@ -11,6 +11,7 @@
 mod context;
 mod control;
 mod exec;
+mod frozen;
 mod item;
 mod matrix;
 mod oracle_context;
@@ -25,6 +26,10 @@ pub use context::build_full_context;
 #[cfg(test)]
 pub(crate) use control::ConditionPlan;
 pub(crate) use control::{ItemEvent, RunControl, RunEvent, RunStarted};
+pub use frozen::{
+    FROZEN_ARTIFACT_KIND, FROZEN_SCHEMA_VERSION, FreezeOptions, FreezeReport, FrozenFile,
+    FrozenQuestions, freeze, hash_question_set,
+};
 pub use item::{ConditionLine, RunItemRecord};
 pub use matrix::{AnswerModel, AnswerModelKind, Condition, Pipeline, RunMatrix, RunSection};
 pub use plan::{BaselineTier, RunItem, plan_items};

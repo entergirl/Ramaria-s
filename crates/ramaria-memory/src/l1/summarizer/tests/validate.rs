@@ -55,6 +55,7 @@ fn validate_summary_empty_fallback() {
         salience: Some(0.5),
         situation_strength: None,
         evidence_notes: None,
+        entities: None,
         continuation: None,
     };
     let sid = ramaria_core::types::new_id();
@@ -73,6 +74,7 @@ fn validate_time_period_invalid() {
         salience: Some(0.5),
         situation_strength: None,
         evidence_notes: None,
+        entities: None,
         continuation: None,
     };
     let sid = ramaria_core::types::new_id();
@@ -91,6 +93,7 @@ fn validate_atmosphere_truncation() {
         salience: Some(0.5),
         situation_strength: None,
         evidence_notes: None,
+        entities: None,
         continuation: None,
     };
     let sid = ramaria_core::types::new_id();
@@ -110,6 +113,7 @@ fn validate_keywords_parsing() {
         salience: Some(0.5),
         situation_strength: None,
         evidence_notes: None,
+        entities: None,
         continuation: None,
     };
     let sid = ramaria_core::types::new_id();
@@ -180,6 +184,7 @@ fn validate_and_build_does_not_inject_situation_strength() {
             salience: Some(0.5),
             situation_strength: llm_value,
             evidence_notes: None,
+            entities: None,
             continuation: None,
         };
         let sid = ramaria_core::types::new_id();
@@ -313,6 +318,7 @@ fn validate_and_build_sets_occurred_at_from_arg() {
         salience: Some(0.5),
         situation_strength: None,
         evidence_notes: None,
+        entities: None,
         continuation: None,
     };
     let sid = ramaria_core::types::new_id();

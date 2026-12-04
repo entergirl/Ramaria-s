@@ -17,7 +17,7 @@ mod tests;
 const PAGE_SIZE: u32 = 1000;
 
 /// 渲染头。
-const HEADER: &str = "[相关记忆]";
+pub(super) const HEADER: &str = "[相关记忆]";
 
 /// 空 L1 的占位正文。
 const EMPTY_BODY: &str = "（无）";

@@ -15,7 +15,7 @@ use sqlx::SqlitePool;
 /// 说明:
 /// - 与 migration 末尾写入的 `schema_version` 键同值；启动预检与读取校验共用本常量，
 ///   避免版本号在多处漂移。
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 pub async fn get_schema_version(pool: &SqlitePool) -> RamariaResult<i32> {
     let version_str: String =

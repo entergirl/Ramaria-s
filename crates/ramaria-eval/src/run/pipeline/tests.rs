@@ -295,10 +295,17 @@ fn concurrency_parses_env_values() {
     assert_eq!(parse_concurrency(Some(" 8 ")), 8, "两侧空白应忽略");
 }
 
-/// oracle-l1 恒串行，不受环境变量影响。
+/// oracle 四档恒串行，不受环境变量影响。
 #[test]
 fn oracle_pipeline_stays_serial() {
-    assert_eq!(concurrency_for(Pipeline::OracleL1), 1);
+    for pipeline in [
+        Pipeline::OracleL1,
+        Pipeline::OracleL1Evidence,
+        Pipeline::OracleRaw1600,
+        Pipeline::OracleRawFull,
+    ] {
+        assert_eq!(concurrency_for(pipeline), 1);
+    }
     assert_eq!(concurrency_for(Pipeline::FullContext), DEFAULT_CONCURRENCY);
 }
 

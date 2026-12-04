@@ -320,6 +320,22 @@ CREATE TABLE trait_evidence (
 CREATE INDEX idx_trait_evidence_trait ON trait_evidence(trait_id);
 CREATE INDEX idx_trait_evidence_event ON trait_evidence(event_id);
 
+CREATE TABLE personality_trait_history (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    persona_uid    TEXT NOT NULL REFERENCES personas(uid),
+    trait_id       INTEGER NOT NULL,   -- 软引用 personality_traits.id（只追加，不随行删除级联）
+    action         TEXT NOT NULL,      -- add / update / deprecate
+    layer          TEXT NOT NULL,      -- base / primary / accent
+    category       TEXT,               -- 领域分类；写入点无法判定时为 NULL
+    trait          TEXT NOT NULL,      -- 标签词
+    status         TEXT NOT NULL,      -- active / deprecated / historical
+    confidence     REAL NOT NULL DEFAULT 0.0,
+    evidence_delta REAL NOT NULL DEFAULT 0.0,
+    created_at     INTEGER NOT NULL
+);
+CREATE INDEX idx_trait_history_uid_time ON personality_trait_history(persona_uid, created_at);
+CREATE INDEX idx_trait_history_trait ON personality_trait_history(trait_id);
+
 CREATE TABLE persona_cluster_snapshots (
     id                       INTEGER PRIMARY KEY AUTOINCREMENT,
     persona_uid              TEXT NOT NULL REFERENCES personas(uid),
@@ -480,4 +496,4 @@ CREATE INDEX idx_memory_vectors_model ON memory_vectors(model, doc_type);
 -- schema 版本键
 -- =========================================================
 
-INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '4');
+INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '5');

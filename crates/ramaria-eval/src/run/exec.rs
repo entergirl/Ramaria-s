@@ -2,7 +2,7 @@
 //!
 //! 设计特点:
 //! - 一题一次执行：新会话 → 可选预置上下文 → 生成，重试只包住生成这一跳
-//! - 预置上下文按管线分支：full-context 取全量摘要，oracle-l1 取 gold 覆盖到的摘要
+//! - 预置上下文按管线分支：full-context 取全量摘要，oracle 四档取 gold 覆盖到的摘要或区间原文
 //! - 失败分两档：会话 / 上下文阶段写 0 次尝试，生成阶段写到超限那一次
 //! - 条件级上下文打包成结构体，避免长参数列表，也让库路径与缓存随条件走
 //! - 日志只记题目标识 / 条件 / 重试次数 / 错误分类，不记问题与回复正文
@@ -18,11 +18,14 @@ use crate::measure::elapsed_ms;
 use super::context::build_full_context;
 use super::item::{ConditionLine, RunItemRecord};
 use super::matrix::{Condition, Pipeline};
-use super::oracle_context::OracleCache;
+use super::oracle_context::{OracleCache, OracleMode};
 use super::plan::RunItem;
 
 /// 评测问答使用的通道标识（与运行器口径一致）。
 const EVAL_CHANNEL: &str = "eval";
+
+/// `oracle-raw-1600` 的固定字符预算。
+const ORACLE_RAW_BUDGET_CHARS: usize = 1600;
 
 // =========================================================
 // 单题执行
@@ -75,7 +78,7 @@ impl ItemRun {
 /// - `engine` / `condition` / `line` / `effective`: 条件级上下文；
 /// - `retry_limit`: 该条件的重试上限；
 /// - `work_db`: 该条件工作库路径，也是 oracle 索引缓存的键；
-/// - `oracle`: 压缩层索引缓存；只有 oracle-l1 管线持有，其余为 `None`。
+/// - `oracle`: 压缩层索引缓存；只有 oracle 管线持有，其余为 `None`。
 ///
 /// 说明: 除 `oracle` 外均为不可变借用，因此同一条件的多道题可以各建一份上下文并发执行。
 pub(super) struct ItemContext<'a> {
@@ -129,39 +132,56 @@ impl<'a> ItemContext<'a> {
 ///
 /// 返回:
 /// - `full-context`: 该人格的全量 L1 摘要；
-/// - `oracle-l1`: gold 覆盖到的 L1 摘要（空 gold 为空串，存在即跳过召回）；
+/// - oracle 四档：gold 覆盖到的 L1 摘要 / 摘要 + 证据 / 区间原文
+///   （空 gold 为空串，存在即跳过召回）；
 /// - 其余管线为 `None`，走检索路径。
+///
+/// 说明: oracle-raw-1600 固定 1600 字符预算；oracle-raw-full 不设字符上限，
+/// 只受生成侧上下文窗口约束。
 async fn preset_context(
     context: &mut ItemContext<'_>,
     item: &RunItem,
 ) -> RamariaResult<Option<String>> {
     let budget = context.condition.budget_chars as usize;
-    match context.condition.pipeline {
-        Pipeline::FullContext => Ok(Some(
-            build_full_context(context.engine, &item.persona_uid, budget).await?,
-        )),
-        Pipeline::OracleL1 => {
-            // 缓存由运行器按条件串行路径注入：拿到别的对象就等于换了索引口径。
-            let Some(oracle) = context.oracle.as_deref_mut() else {
-                return Err(RamariaError::validation(format!(
-                    "oracle-l1 条件缺少索引缓存: {}",
-                    item.row.question_id
-                )));
-            };
-            Ok(Some(
-                oracle
-                    .context(
-                        context.engine,
-                        context.work_db,
-                        &item.persona_uid,
-                        &item.row.gold_message_ids,
-                        budget,
-                    )
-                    .await?,
-            ))
+    let mode = match context.condition.pipeline {
+        Pipeline::FullContext => {
+            return Ok(Some(
+                build_full_context(context.engine, &item.persona_uid, budget).await?,
+            ));
         }
-        _ => Ok(None),
-    }
+        Pipeline::OracleL1 => OracleMode::L1 {
+            budget_chars: budget,
+        },
+        Pipeline::OracleL1Evidence => OracleMode::L1Evidence {
+            budget_chars: budget,
+        },
+        Pipeline::OracleRaw1600 => OracleMode::Raw {
+            budget_chars: ORACLE_RAW_BUDGET_CHARS,
+        },
+        Pipeline::OracleRawFull => OracleMode::Raw {
+            budget_chars: usize::MAX,
+        },
+        _ => return Ok(None),
+    };
+    // 缓存由运行器按条件串行路径注入：拿到别的对象就等于换了索引口径。
+    let Some(oracle) = context.oracle.as_deref_mut() else {
+        return Err(RamariaError::validation(format!(
+            "{} 条件缺少索引缓存: {}",
+            context.condition.pipeline.as_str(),
+            item.row.question_id
+        )));
+    };
+    Ok(Some(
+        oracle
+            .context(
+                context.engine,
+                context.work_db,
+                &item.persona_uid,
+                &item.row.gold_message_ids,
+                mode,
+            )
+            .await?,
+    ))
 }
 
 /// 执行一道题：新会话 → 可选预置上下文 → 生成（含重试）。

@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    EvidenceDirection, FactSource, FactStatus, FactTier, PersonaKind, ProfileField, TraitLayer,
-    TraitSource, TraitStatus, now_ms,
+    EvidenceDirection, FactSource, FactStatus, FactTier, PersonaKind, ProfileField,
+    TraitHistoryAction, TraitLayer, TraitSource, TraitStatus, now_ms,
 };
 
 // =========================================================
@@ -290,4 +290,32 @@ impl PersonalityTrait {
             updated_at: now,
         }
     }
+}
+
+/// 画像变更历史条目（`personality_trait_history` 表）。
+///
+/// 职责:
+/// - 只追加记录画像条目的新增、更新与废弃，供界面按时间回溯。
+///
+/// 字段约定:
+/// - `trait_id`: 软引用 `personality_traits.id`，不随行删除级联；
+/// - `category`: 条目的领域分类，写入点无法判定时为 `None`；
+/// - `evidence_delta`: 本次变更带来的有效证据量增量，无法计算时为 0.0。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalityTraitHistory {
+    /// 内部索引（INTEGER AUTOINCREMENT），新建时为 0
+    pub id: i64,
+    pub persona_uid: String,
+    /// 软引用 personality_traits.id
+    pub trait_id: i64,
+    pub action: TraitHistoryAction,
+    pub layer: TraitLayer,
+    /// 领域分类（关键词主分类），无法判定时为 None
+    pub category: Option<String>,
+    pub trait_label: String,
+    pub status: TraitStatus,
+    pub confidence: f64,
+    /// 有效证据量增量
+    pub evidence_delta: f64,
+    pub created_at: i64,
 }

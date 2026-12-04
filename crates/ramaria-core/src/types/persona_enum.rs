@@ -370,3 +370,28 @@ impl TraitStatus {
         }
     }
 }
+
+/// 画像变更历史动作。
+///
+/// 状态:
+/// - `Add`: 新增画像条目；
+/// - `Update`: 覆盖已有条目的含义或置信度；
+/// - `Deprecate`: 将条目标记为废弃。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum TraitHistoryAction {
+    Add,
+    Update,
+    Deprecate,
+}
+
+impl TraitHistoryAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Update => "update",
+            Self::Deprecate => "deprecate",
+        }
+    }
+}

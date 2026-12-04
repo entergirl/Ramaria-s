@@ -146,10 +146,10 @@
     "error"
   ],
   "schema": {
-    "tables": 29,
-    "columns": 261,
-    "explicit_indexes": 45,
-    "foreign_keys": 28,
-    "schema_version": "4"
+    "tables": 30,
+    "columns": 272,
+    "explicit_indexes": 47,
+    "foreign_keys": 29,
+    "schema_version": "5"
   }
 }
