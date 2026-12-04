@@ -19,20 +19,18 @@ use crate::bm25::DocId;
 use crate::decay::{DecayConfig, calc_retention};
 use crate::graph_retriever::graph_hits_to_rrf_pairs;
 use crate::rrf::{ChannelResult, FusedResult, OptionalChannels, rrf_fuse_optional};
-use crate::trace::{
-    ChannelCandidate, ChannelTrace, DropReason, DroppedTrace, FusedEntryTrace, RetrievalTrace,
-    TraceChannel,
-};
+use crate::trace::{DropReason, DroppedTrace, FusedEntryTrace, RetrievalTrace, TraceChannel};
 use crate::vector::{VectorHit, VectorIndex};
 use ramaria_core::keyword::KeywordToken;
 
 use super::Retriever;
 use super::helpers::{
-    count_keyword_matches, label_persona_uid, label_time_ms, parse_doc_label, parse_graph_label,
-    resolve_bm25_doc,
+    count_keyword_matches, label_time_ms, parse_doc_label, parse_graph_label, resolve_bm25_doc,
 };
 use super::quota::persona_amplified_max_entities;
 use super::types::{L1DocView, SearchRequest, SearchResult};
+use persona::filter_channel_persona;
+use trace::channel_trace;
 
 /// 向量检索失败告警节流窗口（按累计次数）：首次失败立即告警，其后每 100 次告警一次。
 const VECTOR_SEARCH_WARN_EVERY: u64 = 100;
@@ -327,46 +325,23 @@ impl Retriever {
 
         // ---- persona 预过滤（融合前逐通道隔离） ----
         // 必须在融合前完成：其他人格的候选会先占通道名次与融合截断名额，把目标人格
-        // 挤出结果。过滤后空通道归一为缺席（None），与未来过滤同一口径。
-        // 轨迹只记每个通道前 `request.top_k` 名内的不匹配候选，避免深位候选刷屏。
+        // 挤出结果。具体过滤与轨迹记录见 `persona::filter_channel_persona`。
         let mut persona_drops: Vec<DroppedTrace> = Vec::new();
         if let Some(target) = request.persona_uid.as_deref() {
-            let collect_drops = trace.is_some();
-            for channel in [
-                &mut vector_channel,
-                &mut bm25_channel,
-                &mut graph_channel,
-                &mut keyword_channel,
-            ] {
-                let Some(result) = channel.as_mut() else {
-                    continue;
-                };
-                let mut kept = Vec::with_capacity(result.results.len());
-                for (rank, (label, score)) in
-                    std::mem::take(&mut result.results).into_iter().enumerate()
-                {
-                    let persona = label_persona_uid(&label, &self.l1_docs, &self.l2_docs);
-                    let mismatch = persona.as_deref().is_some_and(|uid| uid != target);
-                    if !mismatch {
-                        kept.push((label, score));
-                        continue;
-                    }
-                    if collect_drops && rank < request.top_k {
-                        match persona_drops.iter_mut().find(|d| d.id == label) {
-                            Some(existing) => existing.score = existing.score.max(score),
-                            None => persona_drops.push(DroppedTrace {
-                                id: label.clone(),
-                                reason: DropReason::PersonaMismatch,
-                                score,
-                            }),
-                        }
-                    }
-                }
-                result.results = kept;
-                if result.results.is_empty() {
-                    *channel = None;
-                }
-            }
+            filter_channel_persona(
+                [
+                    &mut vector_channel,
+                    &mut bm25_channel,
+                    &mut graph_channel,
+                    &mut keyword_channel,
+                ],
+                target,
+                request.top_k,
+                &self.l1_docs,
+                &self.l2_docs,
+                trace.is_some(),
+                &mut persona_drops,
+            );
         }
 
         // ---- 轨迹：四通道候选（缺席通道也记一条，active=false、候选为空） ----
@@ -677,46 +652,9 @@ impl Retriever {
     }
 }
 
-// =========================================================
-// 轨迹辅助
-// =========================================================
-
-/// 把通道结果转为轨迹条目。
-///
-/// 参数:
-/// - `channel`: 通道标识；
-/// - `channel_result`: 该通道的检索结果（`None` = 通道关闭 / 无结果）。
-///
-/// 返回:
-/// - 通道轨迹；候选按通道原始顺序编号（`rank` 从 1 起），缺席通道 `active=false`。
-fn channel_trace(
-    channel: TraceChannel,
-    channel_result: Option<&ChannelResult<String>>,
-) -> ChannelTrace {
-    match channel_result {
-        Some(result) if !result.results.is_empty() => ChannelTrace {
-            channel,
-            active: true,
-            candidates: result
-                .results
-                .iter()
-                .enumerate()
-                .map(|(index, (id, raw_score))| ChannelCandidate {
-                    id: id.clone(),
-                    raw_score: *raw_score,
-                    rank: index + 1,
-                })
-                .collect(),
-        },
-        _ => ChannelTrace {
-            channel,
-            active: false,
-            candidates: Vec::new(),
-        },
-    }
-}
-
+mod persona;
 mod specialized;
+mod trace;
 
 impl Retriever {
     /// 清空所有索引和文档。
