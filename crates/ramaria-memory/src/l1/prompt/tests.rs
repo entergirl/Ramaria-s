@@ -216,3 +216,50 @@ fn prior_context_template_keeps_structured_evidence_notes() {
     );
     assert!(prompt.contains("`cause`（可选）"), "应保留 cause 槽位说明");
 }
+
+// =========================================================
+// 解析失败修复提示词
+// =========================================================
+
+/// 修复提示词：追加在原 prompt 之后，给出必填紧凑 schema 与裸 JSON 要求。
+#[test]
+fn repair_prompt_appends_compact_schema() {
+    let conv = "用户：今天想聊聊项目\n助手：好啊";
+    let original = build_l1_prompt(conv, None, None);
+    let repair = build_l1_repair_prompt(&original);
+
+    assert!(
+        repair.starts_with(&original),
+        "修复要求应追加在原 prompt 之后，不改写原任务"
+    );
+    assert!(repair.contains("只输出一个裸 JSON 对象"), "应要求裸 JSON");
+    assert!(repair.contains("不要 markdown"), "应禁止 markdown");
+    // 紧凑 schema 覆盖全部必填字段
+    for field in [
+        "summary",
+        "keywords",
+        "time_period",
+        "atmosphere",
+        "valence",
+        "salience",
+    ] {
+        assert!(repair.contains(field), "紧凑 schema 缺少字段: {field}");
+    }
+    assert!(
+        repair.contains(r#"{"summary":"...","keywords":"..."#),
+        "应给出单行对象示例"
+    );
+    // 可选字段明确允许省略
+    for optional in [
+        "evidence_notes",
+        "continuation",
+        "entities",
+        "situation_strength",
+    ] {
+        assert!(
+            repair.contains(optional),
+            "应说明可选字段可省略: {optional}"
+        );
+    }
+    assert!(repair.contains("无法确定时直接省略"), "应给出省略口径");
+}

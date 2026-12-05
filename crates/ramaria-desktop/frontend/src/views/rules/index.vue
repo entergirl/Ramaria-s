@@ -33,6 +33,7 @@ const {
   personaUid,
   personaOpen,
   rules,
+  criteria,
   saving,
   pane,
   draftReaction,
@@ -232,6 +233,7 @@ onBeforeUnmount(() => {
 
         <RuleDetailPanel
           :rule="activeRule"
+          :criteria="criteria"
           :evidence="evidence"
           :reaction="draftReaction"
           :avoid="draftAvoid"

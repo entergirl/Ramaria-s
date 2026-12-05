@@ -8,7 +8,8 @@
 //! - 激活 motives 字段写入 + event_relations 表写入
 //! - 触发条件: 未吸收 L1 ≥ 5 条 或 最早未吸收 L1 ≥ 7 天
 //! - TopicBatcher 将未吸收 L1 聚类为 TopicCluster，每簇独立调用 LLM 提取事件
-//! - 降级兜底: LLM 调用失败或 JSON 解析失败 → 退化为低置信混合事件
+//! - 两阶段契约: 候选枚举（不设上限）→ 代码校验/去重/排序/截断 → 字段展开
+//! - 展开缺失或失败时用候选骨架合成事件，不整簇丢弃；候选阶段失败才降级
 //! - 事件写入前自动生成 paraphrase（attitude 存在且非空时）
 //! - 全流程收集事件 / 来源 / 关系后在单事务内写入并标记 L1 吸收（任一步失败整体回滚）
 //! - 所有可恢复错误转换为 RamariaError，保留上下文
@@ -28,7 +29,7 @@ use super::context_retriever::{ContextRetriever, ContextRetrieverConfig};
 use super::degrade::DegradeConfig;
 use super::paraphrase::{ParaphraseConfig, generate_paraphrase};
 use super::prompt::{
-    build_event_extraction_prompt_for_persona,
+    build_event_candidate_prompt_for_persona, build_event_extraction_prompt_for_persona,
     build_event_extraction_prompt_with_context_for_persona,
 };
 use crate::retriever::Retriever;
@@ -39,10 +40,11 @@ mod convert;
 mod dedup;
 mod parse;
 mod relations;
+mod select;
 mod trigger;
 
 use dedup::{compute_l1_set_fingerprint, event_text_similarity};
-use parse::ExtractedEventJson;
+use select::{format_candidate_block, map_expansion, select_candidates};
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +69,7 @@ pub struct EventExtractorConfig {
     pub trigger_days: i64,
     /// 单次提取最多取多少条 L1
     pub max_l1_per_batch: usize,
-    /// 事件输出截断: 最多提取多少条事件
+    /// 事件输出上限: 每簇候选排序后最多入选多少条事件
     pub max_events: usize,
     /// 降级事件配置
     pub degrade: DegradeConfig,

@@ -279,6 +279,71 @@ fn cross_session_narrative_empty() {
     assert!(narrative.is_empty());
 }
 
+/// 取单条摘要叙事的锚点部分（去掉固定前缀与结尾句号）。
+fn single_topic(narrative: &str) -> &str {
+    narrative
+        .strip_prefix("你和对方聊过：")
+        .and_then(|text| text.strip_suffix("。"))
+        .expect("单条叙事引导句结构")
+}
+
+#[test]
+fn cross_session_narrative_anchor_cuts_at_clause_boundary() {
+    let summaries = vec![
+        "今天讨论了项目延期，大家决定下周再评估；随后聊到周末爬山计划，气氛轻松。".to_string(),
+    ];
+    let narrative = build_cross_session_narrative(&summaries);
+    let topic = single_topic(&narrative);
+
+    assert_eq!(topic, "今天讨论了项目延期，大家决定下周再评估");
+    assert!(!topic.contains("随后"), "锚点不应跨句带入下一话题");
+    assert!(topic.chars().count() <= 30, "锚点超出长度上限");
+    assert!(
+        !topic.ends_with(&['，', '；', '、', ',', ';', '。'][..]),
+        "锚点不应以句读结尾"
+    );
+}
+
+#[test]
+fn cross_session_narrative_anchor_stops_at_sentence_end() {
+    let summaries = vec![
+        "今天讨论了项目延期。大家决定下周再评估并调整排期，同时通知相关同事与客户，安排后续跟进。"
+            .to_string(),
+    ];
+    let narrative = build_cross_session_narrative(&summaries);
+
+    assert_eq!(single_topic(&narrative), "今天讨论了项目延期");
+}
+
+#[test]
+fn cross_session_narrative_short_summary_drops_trailing_period() {
+    let summaries = vec!["讨论了周末的爬山路线。".to_string()];
+    let narrative = build_cross_session_narrative(&summaries);
+    let topic = single_topic(&narrative);
+
+    assert_eq!(topic, "讨论了周末的爬山路线");
+    assert!(!topic.ends_with('。'));
+}
+
+#[test]
+fn cross_session_narrative_anchor_hard_cuts_without_punctuation() {
+    let summary = "一二三四五六七八九十".repeat(4);
+    let narrative = build_cross_session_narrative(std::slice::from_ref(&summary));
+    let topic = single_topic(&narrative);
+
+    assert_eq!(topic.chars().count(), 30);
+    assert_eq!(topic, summary.chars().take(30).collect::<String>());
+}
+
+#[test]
+fn cross_session_narrative_short_summary_keeps_content() {
+    let summaries = vec!["聊了聊最近的工作安排，".to_string()];
+    let narrative = build_cross_session_narrative(&summaries);
+    let topic = single_topic(&narrative);
+
+    assert_eq!(topic, "聊了聊最近的工作安排");
+}
+
 // ---- Capacity 块测试 ----
 
 #[test]

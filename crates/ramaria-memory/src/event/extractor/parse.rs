@@ -1,7 +1,8 @@
 //! crates/ramaria-memory/src/event/extractor/parse.rs - LLM 响应解析与事件 JSON 结构
 //!
 //! 设计特点:
-//! - 定义 LLM 提取结果的反序列化结构（新格式对象 / 旧格式数组 / 单对象）。
+//! - 定义候选枚举与事件展开两类 LLM 响应的反序列化结构。
+//! - 候选响应支持对象外壳与裸数组两种形态（`CandidateResponse`）。
 //! - 统一 `EventResponse` → `ParsedExtractionResult` 的转换入口（`into_result`）。
 //! - 提供 LLM 输出字段到领域类型的解析（presentation / relation kind / 时间戳）。
 //! - 仅被父模块 `extractor` 依赖，项以 `pub(super)` 对外可见。
@@ -97,6 +98,54 @@ pub(super) enum EventResponse {
 pub(super) struct ParsedExtractionResult {
     pub(super) events: Vec<ExtractedEventJson>,
     pub(super) relations: Option<Vec<EventRelationOutput>>,
+}
+
+// =========================================================
+// 候选枚举响应 JSON 结构（阶段 1）
+// =========================================================
+
+/// LLM 返回的单条候选事件。
+///
+/// 字段约定:
+/// - `title` / `summary` 允许缺失，校验阶段按空串或不存在判定无效。
+/// - `source_l1_indexes` 为 1-based 的 L1 序号列表，缺失时按空列表处理。
+/// - `confidence` 仅用于排序与事件初值，不设准入门槛。
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct CandidateJson {
+    pub(super) title: Option<String>,
+    pub(super) summary: Option<String>,
+    #[serde(default)]
+    pub(super) source_l1_indexes: Vec<usize>,
+    pub(super) confidence: Option<f64>,
+}
+
+/// 候选枚举响应的顶层结构：新格式对象或裸数组。
+///
+/// 解析策略:
+/// 1. 对象 `{"candidates":[...]}` → `Object`
+/// 2. 裸数组 `[...]` → `Array`
+/// 3. 其余形态按解析失败处理（调用方走降级）
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum CandidateResponse {
+    Object(CandidateEnvelope),
+    Array(Vec<CandidateJson>),
+}
+
+/// 候选枚举对象外壳。
+#[derive(Debug, Deserialize)]
+pub(super) struct CandidateEnvelope {
+    pub(super) candidates: Vec<CandidateJson>,
+}
+
+impl CandidateResponse {
+    /// 统一取出候选列表（两种形态的差异在此收敛）。
+    pub(super) fn into_candidates(self) -> Vec<CandidateJson> {
+        match self {
+            CandidateResponse::Object(envelope) => envelope.candidates,
+            CandidateResponse::Array(list) => list,
+        }
+    }
 }
 
 // =========================================================

@@ -1,7 +1,9 @@
 //! crates/ramaria-memory/src/event/extractor/pipeline.rs - L1→L2 事件提取主流程
 //!
 //! 设计特点:
-//! - 触发门禁 → 未吸收 L1 语义聚类 → 逐簇 LLM 提取 → 解析与去重
+//! - 触发门禁 → 未吸收 L1 语义聚类 → 逐簇两阶段提取（候选枚举 → 字段展开）
+//! - 候选枚举不设数量上限，代码按来源数/置信度排序后以 `max_events` 截断
+//! - 展开缺失或失败时用候选骨架合成事件，不整簇丢弃；候选阶段失败才降级
 //! - 失败降级为低置信混合事件，全流程收集后单事务写入
 //! - 写入前自动生成 paraphrase，任一步失败整体回滚
 
@@ -18,14 +20,19 @@ impl<'a> EventExtractor<'a> {
     /// 1. 检查触发条件
     /// 2. 如果不满足触发条件，静默返回空 Vec
     /// 3. 读取未吸收 L1 并通过 TopicBatcher 语义聚类
-    /// 4. 对每个簇调用 LLM 提取事件（失败/解析失败时降级为低置信混合事件）
+    /// 4. 对每个簇两阶段调用 LLM：
+    ///    - 候选枚举（不注入补充上下文，不设数量上限）；
+    ///    - 代码选择（校验/去重/排序/截断）；
+    ///    - 字段展开（逐条展开 11 字段与关系）。
+    ///
+    ///    候选阶段失败/无候选时降级为低置信混合事件；展开失败时用候选骨架合成事件。
     /// 5. 解析 JSON → 构建 MemoryEvent 列表（含 paraphrase 生成与相似度去重）
     /// 6. 收集事件 + 来源链接 + 事件关系 + 待吸收 L1
     /// 7. 单事务写入批次（事件 + 来源 + 关系 + L1 吸收标记）
     ///
     /// 注意:
     /// - `event_relations` 映射见 `map_cluster_relations`（6 种关系类型）。
-    ///   映射条件：LLM 返回 relations 且本簇已保存事件数 ≥ 2；
+    ///   映射条件：展开结果事件数与选中候选数一致，且本簇已保存事件数 ≥ 2；
     ///   索引越界/端点被相似度去重跳过/自引用均丢弃，不错误连边。
     /// - 批次写入为全事务语义（`StorageBackend::save_event_batch`）：
     ///   任一环节失败整体回滚并上抛，上层重试不会产生半批数据。
@@ -35,8 +42,7 @@ impl<'a> EventExtractor<'a> {
     ///
     /// 返回:
     /// - 成功时返回提取的事件列表（可能为空；事件 id 已回填）。
-    /// - LLM 调用失败时返回错误（上层应重试或降级）；
-    ///   批次写入失败时整体回滚并返回错误。
+    /// - 批次写入失败时整体回滚并返回错误（上层应重试或降级）。
     pub async fn extract_events(&mut self, persona_uid: &str) -> RamariaResult<Vec<MemoryEvent>> {
         // 1. 检查触发条件
         if !self.should_trigger(persona_uid).await? {
@@ -133,7 +139,7 @@ impl<'a> EventExtractor<'a> {
             "TopicBatcher 聚类完成"
         );
 
-        // 4. 对每个簇独立调用 LLM 提取事件。
+        // 4. 对每个簇独立调用 LLM 两阶段提取事件。
         // 循环内只累积，不写库；循环结束后以单事务写入批次（失败整体回滚）。
         // 下标约定: sources / relations 的下标均指向 batch.events 位置。
         let mut batch = EventBatchWrite::default();
@@ -162,7 +168,13 @@ impl<'a> EventExtractor<'a> {
             Vec::new()
         };
         let mut dedup_skipped = 0usize;
-        let mut truncated_events = 0usize;
+        // 候选轨迹计数（只在内存与日志，不写库、不加列）
+        let mut candidate_total = 0usize;
+        let mut selected_total = 0usize;
+        let mut dropped_invalid_total = 0usize;
+        let mut dropped_duplicate_total = 0usize;
+        let mut dropped_cap_total = 0usize;
+        let mut expansion_fallback_total = 0usize;
 
         for (ci, cluster) in clusters.iter().enumerate() {
             let cluster_l1_ids: Vec<Uuid> = cluster.l1_items.iter().map(|i| i.id).collect();
@@ -177,7 +189,7 @@ impl<'a> EventExtractor<'a> {
             // 格式化簇内 L1
             let formatted = Self::format_l1_from_cluster(cluster);
 
-            // CompositeIndex 补充上下文检索
+            // CompositeIndex 补充上下文检索（只用于展开阶段，不进入候选枚举）
             let context_docs = if let Some(retriever) = self.retriever {
                 let ctx_retriever =
                     ContextRetriever::new(retriever, self.config.context_retriever.clone());
@@ -186,12 +198,81 @@ impl<'a> EventExtractor<'a> {
                 Vec::new()
             };
 
-            // 构建 Prompt（带或不带补充上下文）
-            // 使用 persona 实际名称替代"用户"
-            // 注入对话另一方角色提示
             let other_name = self.config.other_persona_name.as_deref();
-            let prompt = if context_docs.is_empty() {
-                build_event_extraction_prompt_for_persona(&formatted, &persona_name, other_name)
+
+            // ===== 阶段 1：候选枚举（召回，不注入补充上下文）=====
+            let candidate_prompt =
+                build_event_candidate_prompt_for_persona(&formatted, &persona_name, other_name);
+            let candidate_request = self.build_request(candidate_prompt);
+            let raw_candidates = match self.llm.chat(&candidate_request).await {
+                Ok(text) => text,
+                Err(e) => {
+                    warn!(%persona_uid, cluster_idx = ci, error=%e,
+                        "簇 {} 候选枚举调用失败，触发降级", ci);
+                    self.push_degraded_cluster(
+                        persona_uid,
+                        &cluster_l1,
+                        &cluster_l1_ids,
+                        &mut batch,
+                        &mut all_l1_ids,
+                    );
+                    continue;
+                }
+            };
+            // 隐私红线：LLM 原始响应不落日志，仅记录字符长度供诊断
+            debug!(%persona_uid, cluster_idx = ci,
+                len = raw_candidates.chars().count(),
+                "候选枚举返回 {} 字符（原始响应不记录）", raw_candidates.chars().count());
+
+            let candidates = match Self::parse_candidate_response(&raw_candidates) {
+                Ok(list) => list,
+                Err(_) => {
+                    warn!(%persona_uid, cluster_idx = ci, "簇 {} 候选枚举解析失败，触发降级", ci);
+                    self.push_degraded_cluster(
+                        persona_uid,
+                        &cluster_l1,
+                        &cluster_l1_ids,
+                        &mut batch,
+                        &mut all_l1_ids,
+                    );
+                    continue;
+                }
+            };
+
+            // 代码选择：校验来源、去重、排序、按上限截断（不设置信度门槛）
+            let selection = select_candidates(candidates, cluster_size, self.config.max_events);
+            if selection.selected.is_empty() {
+                warn!(%persona_uid, cluster_idx = ci,
+                    candidate_count = selection.candidate_count,
+                    "簇 {} 无有效候选，触发降级", ci);
+                self.push_degraded_cluster(
+                    persona_uid,
+                    &cluster_l1,
+                    &cluster_l1_ids,
+                    &mut batch,
+                    &mut all_l1_ids,
+                );
+                continue;
+            }
+
+            // 阶段间节流：避免两连发触发远程 API 速率限制
+            crate::llm_gate::inter_llm_delay(
+                self.config.cluster_delay_ms,
+                &format!("L2 候选→展开 cluster={ci}"),
+            )
+            .await;
+
+            // ===== 阶段 2：字段展开（质量与关系）=====
+            let candidate_block = format_candidate_block(&selection.selected);
+            let candidate_count = selection.selected.len();
+            let expansion_prompt = if context_docs.is_empty() {
+                build_event_extraction_prompt_for_persona(
+                    &candidate_block,
+                    candidate_count,
+                    &formatted,
+                    &persona_name,
+                    other_name,
+                )
             } else {
                 debug!(
                     %persona_uid,
@@ -200,6 +281,8 @@ impl<'a> EventExtractor<'a> {
                     "注入 CompositeIndex 补充上下文"
                 );
                 build_event_extraction_prompt_with_context_for_persona(
+                    &candidate_block,
+                    candidate_count,
                     &formatted,
                     &context_docs,
                     &persona_name,
@@ -207,71 +290,56 @@ impl<'a> EventExtractor<'a> {
                 )
             };
 
-            // 调用 LLM
-            let request_id = Uuid::new_v4();
-            let llm_request = ChatRequest {
-                system_prompt: String::new(),
-                memory_context: None,
-                history: vec![],
-                user_message: prompt,
-                temperature: self.config.temperature,
-                max_tokens: self.config.max_tokens,
-                request_id,
-                template_version: crate::prompt::PROMPT_TEMPLATE_VERSION.to_string(),
-                enable_thinking: None,
-            };
-
-            let raw_response = match self.llm.chat(&llm_request).await {
-                Ok(text) => text,
+            let expansion_request = self.build_request(expansion_prompt);
+            let (parsed_events, relations) = match self.llm.chat(&expansion_request).await {
+                Ok(raw) => {
+                    debug!(%persona_uid, cluster_idx = ci,
+                        len = raw.chars().count(),
+                        "展开返回 {} 字符（原始响应不记录）", raw.chars().count());
+                    match Self::parse_event_response(&raw) {
+                        Ok(parsed) => {
+                            // 关系只在事件数与候选数一致时可用（按位置映射，不错连边）
+                            let relations = if parsed.events.len() == candidate_count {
+                                parsed.relations
+                            } else {
+                                None
+                            };
+                            (parsed.events, relations)
+                        }
+                        Err(_) => {
+                            warn!(%persona_uid, cluster_idx = ci,
+                                "簇 {} 展开解析失败，候选全部走 fallback", ci);
+                            (Vec::new(), None)
+                        }
+                    }
+                }
                 Err(e) => {
-                    warn!(%persona_uid, %request_id, cluster_idx = ci, error=%e,
-                        "簇 {} LLM 调用失败，触发降级", ci);
-                    let (degraded_event, degraded_sources) =
-                        self.degrade_cluster(persona_uid, &cluster_l1);
-                    let batch_index = batch.events.len();
-                    batch.events.push(degraded_event);
-                    for (l1_id, weight) in degraded_sources {
-                        batch.sources.push((batch_index, l1_id, weight));
-                    }
-                    all_l1_ids.extend(cluster_l1_ids);
-                    continue;
+                    warn!(%persona_uid, cluster_idx = ci, error=%e,
+                        "簇 {} 展开调用失败，候选全部走 fallback", ci);
+                    (Vec::new(), None)
                 }
             };
 
-            // 隐私红线：LLM 原始响应不落日志，仅记录字符长度供诊断
-            debug!(%persona_uid, %request_id, cluster_idx = ci,
-                len = raw_response.chars().count(),
-                "LLM 返回 {} 字符（原始响应不记录）", raw_response.chars().count());
+            // 展开映射：每条选中候选都落一条事件，缺失的用候选骨架合成
+            let (expanded, expansion_fallback) = map_expansion(&selection.selected, parsed_events);
 
-            // 解析 JSON
-            let parsed = match Self::parse_event_response(&raw_response) {
-                Ok(result) if !result.events.is_empty() => result,
-                Ok(_) | Err(_) => {
-                    warn!(%persona_uid, cluster_idx = ci, "簇 {} JSON 解析/空结果，触发降级", ci);
-                    let (degraded_event, degraded_sources) =
-                        self.degrade_cluster(persona_uid, &cluster_l1);
-                    let batch_index = batch.events.len();
-                    batch.events.push(degraded_event);
-                    for (l1_id, weight) in degraded_sources {
-                        batch.sources.push((batch_index, l1_id, weight));
-                    }
-                    all_l1_ids.extend(cluster_l1_ids);
-                    continue;
-                }
-            };
-
-            // 截断到 max_events（每簇）。
-            // 说明: LLM 输出超过上限时后段事件被丢弃，属已知压缩上限
-            // （prompt 与默认配置同以 5 为上限，通常仅在不遵守或配置调低时触发）。
-            // 记录丢弃数量供"事件漏抽"诊断。
-            let parsed_events = parsed.events;
-            let truncated_count = parsed_events.len().saturating_sub(self.config.max_events);
-            truncated_events += truncated_count;
-            let extracted: Vec<ExtractedEventJson> = parsed_events
-                .into_iter()
-                .take(self.config.max_events)
-                .collect();
-            let relations = parsed.relations;
+            candidate_total += selection.candidate_count;
+            selected_total += candidate_count;
+            dropped_invalid_total += selection.dropped_invalid;
+            dropped_duplicate_total += selection.dropped_duplicate;
+            dropped_cap_total += selection.dropped_cap;
+            expansion_fallback_total += expansion_fallback;
+            debug!(
+                %persona_uid,
+                cluster_idx = ci,
+                candidate_count = selection.candidate_count,
+                selected_count = candidate_count,
+                dropped_invalid = selection.dropped_invalid,
+                dropped_duplicate = selection.dropped_duplicate,
+                dropped_cap = selection.dropped_cap,
+                expansion_fallback,
+                "事件候选轨迹"
+            );
 
             // 时间范围（按发生时间；L1Item.occurred_at 已是有效值）
             let time_range = (
@@ -301,12 +369,12 @@ impl<'a> EventExtractor<'a> {
             };
 
             // 构建 MemoryEvent 并累积到批次。
-            // batch_index_by_position 与"提取后事件数组"等长、逐位置记录事件在
+            // batch_index_by_position 与"展开后事件数组"等长、逐位置记录事件在
             // batch.events 中的下标：相似度去重跳过的位置保持 None，
-            // 供 relations 按 LLM 输出位置正确映射（见 `map_cluster_relations`，
+            // 供 relations 按展开输出位置正确映射（见 `map_cluster_relations`，
             // 避免压缩后的批次下标把关系连到错误事件）。
-            let mut batch_index_by_position: Vec<Option<usize>> = vec![None; extracted.len()];
-            for (position, ej) in extracted.into_iter().enumerate() {
+            let mut batch_index_by_position: Vec<Option<usize>> = vec![None; expanded.len()];
+            for (position, ej) in expanded.into_iter().enumerate() {
                 let mut event = Self::build_event(
                     persona_uid,
                     ej,
@@ -357,7 +425,7 @@ impl<'a> EventExtractor<'a> {
                 }
             }
 
-            // 收集事件关系（按 LLM 输出位置映射到批次下标；
+            // 收集事件关系（按展开输出位置映射到批次下标；
             // 端点被相似度去重跳过的关系丢弃，不错误连边）。
             let batch_position_count = batch_index_by_position.iter().flatten().count();
             if let Some(ref rels) = relations
@@ -428,10 +496,53 @@ impl<'a> EventExtractor<'a> {
             event_count = all_events.len(),
             absorbed_l1 = absorbed_l1_count,
             dedup_skipped,
-            truncated_events,
+            candidate_total,
+            selected_total,
+            dropped_total = dropped_invalid_total + dropped_duplicate_total + dropped_cap_total,
+            expansion_fallback_total,
+            truncated_events = dropped_cap_total,
             "事件提取完成"
         );
 
         Ok(all_events)
+    }
+
+    // =========================================================
+    // 单簇辅助
+    // =========================================================
+
+    /// 构造事件提取的非流式请求（system_prompt 留空，指令全部放 user 消息）。
+    fn build_request(&self, user_message: String) -> ChatRequest {
+        ChatRequest {
+            system_prompt: String::new(),
+            memory_context: None,
+            history: vec![],
+            user_message,
+            temperature: self.config.temperature,
+            max_tokens: self.config.max_tokens,
+            request_id: Uuid::new_v4(),
+            template_version: crate::prompt::PROMPT_TEMPLATE_VERSION.to_string(),
+            enable_thinking: None,
+        }
+    }
+
+    /// 将单簇降级事件与其来源累积进批次（纯内存，不写库）。
+    ///
+    /// 用于候选枚举调用失败、解析失败或没有有效候选的簇。
+    fn push_degraded_cluster(
+        &self,
+        persona_uid: &str,
+        cluster_l1: &[&MemoryL1],
+        cluster_l1_ids: &[Uuid],
+        batch: &mut EventBatchWrite,
+        all_l1_ids: &mut Vec<Uuid>,
+    ) {
+        let (degraded_event, degraded_sources) = self.degrade_cluster(persona_uid, cluster_l1);
+        let batch_index = batch.events.len();
+        batch.events.push(degraded_event);
+        for (l1_id, weight) in degraded_sources {
+            batch.sources.push((batch_index, l1_id, weight));
+        }
+        all_l1_ids.extend(cluster_l1_ids.iter().copied());
     }
 }

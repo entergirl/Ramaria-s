@@ -19,9 +19,10 @@ use crate::attachment_read::AttachmentImage;
 use crate::types::{
     ChannelOverviewView, FactBrowsePage, FactBrowseRequest, FactDetailView, GroupedFactsView,
     L1BrowsePage, L1BrowseRequest, L1MemoryView, L2BrowsePage, L2BrowseRequest, L3TraitView,
-    PersonalityProfileView, ProfileStatusView, SessionBrowsePage, SessionBrowseRequest,
-    SessionDetailView, SessionMessagesRequest, SessionMessagesView, TraitEvidenceRequest,
-    TraitEvidenceView,
+    MemorySearchPage, MemorySearchRequest, PersonalityProfileView, ProfileStatusView,
+    SessionBrowsePage, SessionBrowseRequest, SessionDetailView, SessionMessagesRequest,
+    SessionMessagesView, TraitEvidenceRequest, TraitEvidenceView, TraitHistoryPage,
+    TraitHistoryRequest, TraitReverseView,
 };
 
 use super::Engine;
@@ -84,6 +85,33 @@ impl Engine {
         crate::browse::trait_evidence(self, req).await
     }
 
+    /// 事件 → 画像反查用例。
+    ///
+    /// 返回:
+    /// - 该事件关联的生效特质（按 `score * decay` 降序）；无证据返回空列表。
+    pub async fn trait_reverse(&self, event_id: i64) -> RamariaResult<Vec<TraitReverseView>> {
+        crate::browse::trait_reverse(self, event_id).await
+    }
+
+    /// 画像更新历史用例（时间倒序，可选按特质过滤）。
+    ///
+    /// 返回:
+    /// - `items`（截断后的历史）与 `total`（过滤后、截断前的条数）。
+    pub async fn trait_history(&self, req: TraitHistoryRequest) -> RamariaResult<TraitHistoryPage> {
+        crate::browse::trait_history(self, req).await
+    }
+
+    /// 全库记忆搜索用例（关键词 / 语义，L1 / L2 / 知识事实统一分页）。
+    ///
+    /// 返回:
+    /// - 命中页；语义不可用时实际模式回退关键词并在 `degraded` 标记原因。
+    pub async fn search_memories(
+        &self,
+        req: MemorySearchRequest,
+    ) -> RamariaResult<MemorySearchPage> {
+        crate::browse::search_memories(self, req).await
+    }
+
     /// 记忆单元证据导出用例：单元 → 覆盖的消息 id 集合（评测侧核对召回证据覆盖）。
     ///
     /// 参数:
@@ -132,6 +160,22 @@ impl Engine {
         req: SessionMessagesRequest,
     ) -> RamariaResult<SessionMessagesView> {
         crate::browse::session_messages(self, req).await
+    }
+
+    /// 会话消息游标分页用例（加载更早的一页）。
+    ///
+    /// 参数:
+    /// - `before_ms`: 游标时间（Unix 毫秒；须为正）；
+    /// - `before_id`: 游标消息 id（同毫秒内的次序键，可空）；
+    /// - `limit`: 本页条数（钳制到 1..=1000）。
+    pub async fn session_messages_before(
+        &self,
+        session_id: Uuid,
+        before_ms: i64,
+        before_id: Option<String>,
+        limit: i64,
+    ) -> RamariaResult<SessionMessagesView> {
+        crate::browse::session_messages_before(self, session_id, before_ms, before_id, limit).await
     }
 
     /// 会话详情用例：会话元数据 + 消息页（全量或分页后翻正）。

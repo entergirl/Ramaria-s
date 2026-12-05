@@ -164,13 +164,15 @@ pub use types::{
     IngestRequest, KeywordEntryView, KeywordPoolView, KeywordSeedItem, KeywordSeedOutcome,
     KeywordSuggestionOutcome, L1BrowsePage, L1BrowseRequest, L1MemoryView, L2BrowsePage,
     L2BrowseRequest, L2EventView, L3TraitView, LocalImageSendOutcome, LocalImageSendRequest,
-    MAX_ITEMS_LIMIT, PendingAliasView, PersonaCardRequest, PersonaCardView, PersonaFileAction,
-    PersonaFileOutcome, PersonaFullView, PersonaPromptPreview, PersonaSection, PersonaSummaryView,
+    MAX_ITEMS_LIMIT, MemorySearchItem, MemorySearchMode, MemorySearchPage, MemorySearchRequest,
+    PendingAliasView, PersonaCardRequest, PersonaCardView, PersonaFileAction, PersonaFileOutcome,
+    PersonaFullView, PersonaPromptPreview, PersonaSection, PersonaSummaryView,
     PersonaUpdateRequest, PersonalityProfileView, ProfileStatusView, PromptPreviewTier, RecallItem,
     RecallLayer, RecallMode, RecallRequest, RecallResult, RecallStats, RecallWithTrace,
     SealOutcome, SessionBrowsePage, SessionBrowseRequest, SessionDetailView, SessionMessageView,
     SessionMessagesRequest, SessionMessagesView, SessionSummaryView, SetupRequest, SetupStatus,
-    StyleView, TimedTurn, TraitDetailView, TraitEvidenceRequest, TraitEvidenceView, TraitView,
+    StyleView, TimedTurn, TraitDetailView, TraitEvidenceRequest, TraitEvidenceView,
+    TraitHistoryItem, TraitHistoryPage, TraitHistoryRequest, TraitReverseView, TraitView,
 };
 pub use update::{UpdateStatus, check_update};
 pub use utt::UttRebuildOutcome;

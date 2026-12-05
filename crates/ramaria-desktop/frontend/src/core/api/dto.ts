@@ -374,6 +374,48 @@ export interface ProfileStatus {
   status_text: string
 }
 
+/**
+ * 事件到画像的反查条目（`get_trait_reverse`）
+ *
+ * 形状: snake_case；`direction` 为 support / contradict / neutral，只含 active 特质
+ */
+export interface TraitReverse {
+  trait_id: number
+  trait_label: string
+  layer: string
+  status: string
+  confidence: number
+  direction: 'support' | 'contradict' | 'neutral'
+  score: number
+  decay: number
+  weight: number
+}
+
+/**
+ * 画像更新历史条目（`get_trait_history`）
+ *
+ * 形状: snake_case；`action` 为 add / update / deprecate，`category` 缺省不输出
+ */
+export interface TraitHistoryItem {
+  id: number
+  trait_id: number
+  action: 'add' | 'update' | 'deprecate'
+  layer: string
+  category: string | null
+  trait_label: string
+  status: string
+  confidence: number
+  evidence_delta: number
+  created_at: number
+}
+
+/** 画像更新历史页（`get_trait_history`）：按时间倒序，`limit` 截断 */
+export interface TraitHistoryResponse {
+  items: TraitHistoryItem[]
+  total: number
+  has_more: boolean
+}
+
 /** 证据链中的 L1 溯源（`get_trait_evidence`）：snake_case，6 字段 */
 export interface EvidenceL1Source {
   l1_id: string
@@ -444,6 +486,37 @@ export interface FactList {
   persona_uid: string
   grouped: Record<string, PersonaFact[]>
   versions: Record<string, PersonaFact[]>
+}
+
+/**
+ * 全库搜索结果条目（`search_memories`）
+ *
+ * 形状: snake_case；`kind` 区分摘要 / 事件 / 知识，语义模式才带 `score`
+ */
+export interface SearchItem {
+  kind: 'l1' | 'l2' | 'fact'
+  id: string
+  title: string
+  summary: string
+  keywords: string[]
+  persona_uid: string | null
+  occurred_at: number
+  score: number | null
+}
+
+/**
+ * 全库搜索响应（`search_memories`）
+ *
+ * 说明:
+ * - `mode` 回显实际生效模式；`degraded = semantic_unavailable` 表示已回退关键词
+ * - 语义模式的 `total` 是候选数，关键词模式的 `total` 是精确命中数
+ */
+export interface SearchResponse {
+  items: SearchItem[]
+  total: number
+  has_more: boolean
+  mode: 'keyword' | 'semantic'
+  degraded: string | null
 }
 
 /**
@@ -735,11 +808,25 @@ export interface BehaviorRuleView {
   updated_at: number
 }
 
-/** 规则列表响应（`list_rules`）：按人格过滤后的规则与总数 */
+/**
+ * 规则判据阈值（`list_rules` 的 `criteria`）
+ *
+ * 说明:
+ * - 阈值由后端给出，前端只展示，不参与判定
+ */
+export interface RuleCriteria {
+  min_evidence: number
+  min_n_eff: number
+  valence_std_limit: number
+  theta_route: number
+}
+
+/** 规则列表响应（`list_rules`）：按人格过滤后的规则、总数与判据阈值 */
 export interface RuleListResponse {
   persona_uid: string
   total: number
   rules: BehaviorRuleView[]
+  criteria?: RuleCriteria | null
 }
 
 /** 规则证据项（`rule_evidence`）：只含脱敏结构化字段，不含对话原文 */

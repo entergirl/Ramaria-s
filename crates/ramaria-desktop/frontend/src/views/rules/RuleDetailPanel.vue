@@ -4,12 +4,13 @@
  *
  * 职责:
  * - 展示并就地编辑规则文本与禁忌词，保存动作由工具栏发起
- * - 展示结构化参数、情境统计与元数据
+ * - 展示结构化参数、情境统计、判据理由与元数据
  * - 展示证据链（事件 id / 权重 / 标题 / 摘要 / 态度）
  *
  * 设计特点:
  * - 规则文本用文本框承载，高度吃掉左列剩余空间，随两列高度变化
  * - 左列两张卡（规则 / 证据链）与右列参数卡等高；证据与参数各自内部滚动并渐隐
+ * - 判据理由只呈现结构化字段与阈值，不出现原文与完整提示词
  * - 校验与保存失败共用一行提示，避免固定高度卡片被撑开
  * - 只呈现已有字段，不推测缺失数据
  */
@@ -20,7 +21,7 @@ import BaseCard from '../../components/base/BaseCard.vue'
 import BaseInput from '../../components/base/BaseInput.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import FadeScroll from '../../components/shell/FadeScroll.vue'
-import type { BehaviorRuleView } from '../../core/api/dto'
+import type { BehaviorRuleView, RuleCriteria } from '../../core/api/dto'
 import { formatDateTime, smartTime } from '../../core/chat/time'
 import { amount, decimal, presentationLabel, signedDecimal } from '../../core/memory/format'
 import {
@@ -33,6 +34,7 @@ import type { EvidenceState } from './useRulesView'
 
 const props = defineProps<{
   rule: BehaviorRuleView
+  criteria: RuleCriteria | null
   evidence: EvidenceState
   reaction: string
   avoid: string
@@ -196,6 +198,40 @@ function onReactionInput(event: Event): void {
           <div class="chips">
             <BaseTag v-for="word in keywords" :key="word" tone="neutral">{{ word }}</BaseTag>
           </div>
+        </div>
+
+        <span class="rule-line" aria-hidden="true" />
+
+        <div class="criteria-head">判据理由</div>
+        <div class="kv">
+          <span class="k">关键词</span>
+          <b>{{ keywords.length ? keywords.join('、') : '未记录' }}</b>
+        </div>
+        <div class="kv">
+          <span class="k">簇规模</span><b>{{ rule.situation.sample_count }}</b>
+        </div>
+        <div class="kv">
+          <span class="k">效价均值</span>
+          <b>
+            {{ signedDecimal(rule.situation.valence_mean) }} ±
+            {{ decimal(rule.situation.valence_std) }}
+          </b>
+        </div>
+        <div v-if="criteria" class="criteria-thresholds">
+          <div class="kv"><span class="k">证据阈值</span><b>≥ {{ criteria.min_evidence }}</b></div>
+          <div class="kv"><span class="k">有效样本</span><b>n_eff ≥ {{ criteria.min_n_eff }}</b></div>
+          <div class="kv">
+            <span class="k">效价波动</span><b>σ ≤ {{ criteria.valence_std_limit }}</b>
+          </div>
+          <div class="kv"><span class="k">路由阈值</span><b>θ ≥ {{ criteria.theta_route }}</b></div>
+        </div>
+        <p v-else class="hint">阈值未记录。</p>
+        <div class="kv">
+          <span class="k">分数</span>
+          <b>
+            置信度 {{ decimal(rule.confidence) }} · 稳定性 {{ decimal(rule.stability) }} ·
+            强度 {{ decimal(rule.params.emotional_intensity) }}
+          </b>
         </div>
 
         <span class="rule-line" aria-hidden="true" />
@@ -445,6 +481,22 @@ function onReactionInput(event: Event): void {
 .params-note .k {
   color: var(--text-3);
   font-size: var(--fs-caption);
+}
+
+.criteria-head {
+  color: var(--text-2);
+  font-size: var(--fs-caption);
+  font-weight: var(--fw-bold);
+  letter-spacing: 0.06em;
+}
+
+/* 阈值成组：与结构化字段同列缩进，便于逐条对照 */
+.criteria-thresholds {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding-left: var(--space-8);
+  border-left: 1px solid var(--border);
 }
 
 @media (max-width: 860px) {

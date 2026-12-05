@@ -47,6 +47,9 @@ export const COMMANDS = {
     getEvidence: 'get_trait_evidence',
     getProfileStatus: 'get_profile_status',
     getFacts: 'get_facts',
+    searchMemories: 'search_memories',
+    getTraitReverse: 'get_trait_reverse',
+    getTraitHistory: 'get_trait_history',
     triggerPipeline: 'trigger_memory_pipeline',
   },
   config: {

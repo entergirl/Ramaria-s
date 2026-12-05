@@ -4,7 +4,8 @@
 //! - 覆盖事件 JSON 解析、字段归一化、去重指纹、关系提取与响应分派等纯逻辑。
 //! - 使用合成事件与 mock LLM/存储，不依赖真实 LLM/embedding。
 use super::parse::{
-    EventRelationOutput, EventResponse, parse_relation_kind, timestamp_to_date_str,
+    EventRelationOutput, EventResponse, ExtractedEventJson, parse_relation_kind,
+    timestamp_to_date_str,
 };
 use super::*;
 use crate::TopicCluster;
@@ -189,6 +190,55 @@ fn parse_with_prefix_text() {
 fn parse_invalid_json_returns_error() {
     let raw = "这不是JSON";
     assert!(EventExtractor::parse_event_response(raw).is_err());
+}
+
+// ---- parse_candidate_response（阶段 1）---
+
+#[test]
+fn parse_candidate_object() {
+    let raw = r#"{"candidates":[
+        {"title":"项目延期","summary":"需求变更导致延期","source_l1_indexes":[1,2],"confidence":0.8},
+        {"title":"晨跑计划","summary":"计划每周晨跑三次","source_l1_indexes":[3],"confidence":0.6}
+    ]}"#;
+    let candidates = EventExtractor::parse_candidate_response(raw).unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].title.as_deref(), Some("项目延期"));
+    assert_eq!(candidates[0].source_l1_indexes, vec![1, 2]);
+    assert_eq!(candidates[0].confidence, Some(0.8));
+}
+
+#[test]
+fn parse_candidate_bare_array() {
+    let raw =
+        r#"[{"title":"单条","summary":"裸数组形态","source_l1_indexes":[1],"confidence":0.7}]"#;
+    let candidates = EventExtractor::parse_candidate_response(raw).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].title.as_deref(), Some("单条"));
+}
+
+#[test]
+fn parse_candidate_with_think_tags() {
+    let raw = "<think>分析中</think>\n{\"candidates\":[{\"title\":\"测试\",\"summary\":\"摘要\",\"source_l1_indexes\":[1],\"confidence\":0.7}]}";
+    let candidates = EventExtractor::parse_candidate_response(raw).unwrap();
+    assert_eq!(candidates.len(), 1);
+}
+
+#[test]
+fn parse_candidate_repairs_unbalanced_braces() {
+    // 数组元素后多一个右花括号：严格解析失败，修复后可解析
+    let raw = r#"{"candidates":[{"title":"项目延期","summary":"需求变更导致延期","source_l1_indexes":[1],"confidence":0.8}}]}"#;
+    assert!(
+        serde_json::from_str::<serde_json::Value>(raw).is_err(),
+        "夹具本身应为非法 JSON"
+    );
+    let candidates = EventExtractor::parse_candidate_response(raw).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].title.as_deref(), Some("项目延期"));
+}
+
+#[test]
+fn parse_candidate_garbage_returns_error() {
+    assert!(EventExtractor::parse_candidate_response("这不是 JSON").is_err());
 }
 
 // ---- 新格式解析 ----

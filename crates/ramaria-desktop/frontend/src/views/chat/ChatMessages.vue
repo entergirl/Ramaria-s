@@ -6,10 +6,12 @@
  * - 渲染消息、日期分隔条、流式气泡、失败重试与加载 / 空 / 错误三态
  * - 新消息到达时贴底滚动；用户上翻后不打断阅读
  * - 通知定位时滚动到目标消息并短暂高亮
+ * - 有更早消息时在顶部提供「加载更早」，加载后保持视觉位置
  *
  * 设计特点:
  * - 日期分隔条按本地自然日插入，第一条固定标注会话开始时间
  * - 流式渲染的真相源是累积全文，分隔符临时显示为换行
+ * - 前插更早消息时按高度差补偿滚动位置，不把视图拉回底部
  * - 空态不提供按钮：输入区本身即可开始对话
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
@@ -22,6 +24,7 @@ import { canRecall } from '../../core/chat/recall'
 import { dayDivider, dayKey, formatDateTime } from '../../core/chat/time'
 import type { SessionMessage } from '../../core/api/dto'
 import { stateCopy } from '../../core/stateCopy'
+import { pushToast } from '../../core/toast'
 import { useNow } from '../../core/useNow'
 import { useChatStore } from '../../stores/chat'
 import { useSessionStore } from '../../stores/session'
@@ -164,6 +167,25 @@ watch(
 onMounted(() => {
   void scrollToBottom()
 })
+
+/** 加载更早一页：记录加载前后的高度差，把滚动位置换算回原视觉位置 */
+async function loadOlder(): Promise<void> {
+  const element = host.value
+  const beforeHeight = element?.scrollHeight ?? 0
+  const beforeTop = element?.scrollTop ?? 0
+  pinned.value = false
+  const ok = await session.loadOlder()
+  if (!ok) {
+    if (session.error) {
+      pushToast({ tone: 'danger', message: session.error })
+    }
+    return
+  }
+  await nextTick()
+  if (element) {
+    element.scrollTop = beforeTop + (element.scrollHeight - beforeHeight)
+  }
+}
 </script>
 
 <template>
@@ -194,6 +216,18 @@ onMounted(() => {
     </BaseEmptyState>
 
     <template v-else>
+      <div v-if="session.hasMore" class="older-row">
+        <BaseButton
+          variant="ghost"
+          size="sm"
+          :loading="session.loadingOlder"
+          :disabled="session.loadingOlder"
+          @click="loadOlder"
+        >
+          加载更早
+        </BaseButton>
+      </div>
+
       <template v-for="item in items" :key="item.key">
         <p v-if="item.kind === 'divider'" class="divider">{{ item.text }}</p>
         <ChatMessage
@@ -311,6 +345,14 @@ onMounted(() => {
 
 .skeleton-row {
   display: flex;
+  padding: var(--space-4) 0;
+}
+
+/* 更早一页入口居中，与消息列同宽，不参与气泡布局 */
+.older-row {
+  display: flex;
+  flex: none;
+  justify-content: center;
   padding: var(--space-4) 0;
 }
 

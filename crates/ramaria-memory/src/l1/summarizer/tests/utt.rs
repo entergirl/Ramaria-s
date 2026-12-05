@@ -390,9 +390,10 @@ async fn block_failure_degrades_and_later_blocks_continue() {
     storage.add_messages(sid, two_block_session(sid));
 
     let llm = MockLlmProvider::new("test-model");
-    // 块1 返回非法 JSON（模拟 LLM 故障）；块2 正常
+    // 块1 首轮与修复重试均返回非法 JSON（模拟 LLM 故障）；块2 正常
     llm.set_responses(vec![
         "这不是 JSON".to_string(),
+        "仍不是 JSON".to_string(),
         llm_json("块2 摘要", Some("转折")),
     ]);
 
@@ -412,6 +413,7 @@ async fn block_failure_degrades_and_later_blocks_continue() {
     let saved = storage.saved_l1_entries();
     assert_eq!(saved.len(), 1, "失败块不写库，成功块照常写库");
     assert_eq!(saved[0].summary, "块2 摘要");
+    assert_eq!(llm.call_count(), 3, "失败块首轮 + 一次重试，成功块一次");
     // 块2 的上文来自块1 原文（短块形态，无需 L1）
     let last = llm.last_request().expect("应有请求记录");
     assert!(
@@ -430,7 +432,13 @@ async fn all_blocks_fail_returns_error_no_partial_write() {
     storage.add_messages(sid, two_block_session(sid));
 
     let llm = MockLlmProvider::new("test-model");
-    llm.set_responses(vec!["坏1".to_string(), "坏2".to_string()]);
+    // 每块首轮 + 一次修复重试均失败
+    llm.set_responses(vec![
+        "坏1".to_string(),
+        "坏1-重试".to_string(),
+        "坏2".to_string(),
+        "坏2-重试".to_string(),
+    ]);
 
     let config = L1SummarizerConfig {
         persona_uid: Some("char-0001".into()),
@@ -441,6 +449,7 @@ async fn all_blocks_fail_returns_error_no_partial_write() {
     let summarizer = L1Summarizer::new(&llm, &storage, config);
     let result = summarizer.summarize_session(sid).await;
     assert!(result.is_err(), "全部块失败应返回错误");
+    assert_eq!(llm.call_count(), 4, "两块各首轮 + 一次重试");
     assert!(
         storage.saved_l1_entries().is_empty(),
         "全部失败不应有任何写入"

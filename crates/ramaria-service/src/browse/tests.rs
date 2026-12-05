@@ -11,6 +11,7 @@
 //! - 全部数据为合成样例；不访问 OS keychain、不连网、不使用真实用户数据。
 
 mod l1;
+mod session_cursor;
 mod session_preview;
 mod units;
 

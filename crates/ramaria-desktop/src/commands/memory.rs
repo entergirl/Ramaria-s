@@ -8,15 +8,18 @@
 //! - 隐私：视图不含原文消息；日志只记计数与人格标识
 
 use crate::DesktopState;
-use ramaria_service::{L1BrowseRequest, L2BrowseRequest, TraitEvidenceRequest};
+use ramaria_service::{
+    L1BrowseRequest, L2BrowseRequest, MemorySearchMode, MemorySearchRequest, TraitEvidenceRequest,
+    TraitHistoryRequest,
+};
 use std::collections::HashMap;
 use tauri::State;
 
 use super::memory_view::fact_to_view;
 pub use super::memory_view::{
     EventInEvidenceView, FactListView, L1SourceView, MemoryEventView, MemoryL1View,
-    PersonaFactView, PersonaView, PersonalityProfileView, ProfileStatusView, TraitDetailView,
-    TraitEvidenceChainView,
+    MemorySearchPageView, PersonaFactView, PersonaView, PersonalityProfileView, ProfileStatusView,
+    TraitDetailView, TraitEvidenceChainView,
 };
 
 // =========================================================
@@ -466,4 +469,201 @@ pub async fn get_facts(
         grouped,
         versions,
     })
+}
+
+// =========================================================
+// search_memories — 全库记忆搜索
+// =========================================================
+
+/// 全库记忆搜索（L1 摘要、L2 事件与知识事实统一检索）。
+///
+/// 参数:
+/// - `persona_uid`: 可选，按人格过滤（缺省 = 全库）
+/// - `query`: 搜索关键词（最多 200 字）
+/// - `mode`: `keyword` / `semantic`（缺省 keyword）
+/// - `limit`: 单页条数（缺省 20，钳制 1..=50）
+/// - `offset`: 分页偏移（缺省 0，负值按 0）
+///
+/// 返回:
+/// - 命中页；语义不可用时实际模式回退关键词并带 `degraded` 标记。
+#[tauri::command]
+#[tracing::instrument(skip(state))]
+pub async fn search_memories(
+    state: State<'_, DesktopState>,
+    persona_uid: Option<String>,
+    query: String,
+    mode: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<MemorySearchPageView, String> {
+    let mode = parse_search_mode(mode.as_deref())?;
+    let limit = limit.unwrap_or(20).clamp(1, 50) as u32;
+    let offset = offset.unwrap_or(0).max(0) as u32;
+
+    let page = state
+        .engine
+        .search_memories(MemorySearchRequest {
+            query,
+            persona: persona_uid,
+            mode,
+            limit,
+            offset,
+        })
+        .await
+        .map_err(|e| crate::commands::service_error_message(&e, "搜索记忆失败"))?;
+
+    tracing::debug!(
+        count = page.items.len(),
+        total = page.total,
+        mode = page.mode.as_str(),
+        degraded = ?page.degraded,
+        "search_memories 完成"
+    );
+    Ok(MemorySearchPageView::from(page))
+}
+
+/// 解析搜索模式参数：缺省 / 空串为关键词，未知值拒绝。
+fn parse_search_mode(raw: Option<&str>) -> Result<MemorySearchMode, String> {
+    match raw.map(str::trim).filter(|mode| !mode.is_empty()) {
+        None | Some("keyword") => Ok(MemorySearchMode::Keyword),
+        Some("semantic") => Ok(MemorySearchMode::Semantic),
+        Some(other) => Err(format!("搜索模式不合法: {other}")),
+    }
+}
+
+// =========================================================
+// get_trait_reverse — 事件 → 画像反查
+// =========================================================
+
+/// 查询某条事件关联的生效特质（事件卡跳转画像的入口数据）。
+///
+/// 参数:
+/// - `event_id`: 事件主键（须为正整数）。
+///
+/// 返回:
+/// - 按 `score * decay` 降序的生效特质列表；无证据返回空数组。
+#[tauri::command]
+#[tracing::instrument(skip(state))]
+pub async fn get_trait_reverse(
+    state: State<'_, DesktopState>,
+    event_id: i64,
+) -> Result<Vec<ramaria_service::TraitReverseView>, String> {
+    if event_id <= 0 {
+        return Err("event_id 必须为正整数".to_string());
+    }
+
+    let views = state
+        .engine
+        .trait_reverse(event_id)
+        .await
+        .map_err(|e| crate::commands::service_error_message(&e, "查询事件画像反查失败"))?;
+
+    tracing::debug!(event_id, count = views.len(), "get_trait_reverse 完成");
+    Ok(views)
+}
+
+// =========================================================
+// get_trait_history — 画像更新历史
+// =========================================================
+
+/// 查询指定人格的画像变更历史（时间倒序）。
+///
+/// 参数:
+/// - `persona_uid`: 目标人格（必填）
+/// - `trait_id`: 可选，按特质过滤
+/// - `limit`: 返回条数上限（缺省 200，钳制 1..=500）
+///
+/// 返回:
+/// - `items`（截断后的历史）与 `total`（过滤后、截断前的条数）。
+#[tauri::command]
+#[tracing::instrument(skip(state))]
+pub async fn get_trait_history(
+    state: State<'_, DesktopState>,
+    persona_uid: String,
+    trait_id: Option<i64>,
+    limit: Option<i64>,
+) -> Result<ramaria_service::TraitHistoryPage, String> {
+    if persona_uid.trim().is_empty() {
+        return Err("人格 UID 不能为空".to_string());
+    }
+    let limit = limit.map(|value| value.clamp(1, 500) as u32);
+
+    let page = state
+        .engine
+        .trait_history(TraitHistoryRequest {
+            persona: persona_uid,
+            trait_id,
+            limit,
+        })
+        .await
+        .map_err(|e| crate::commands::service_error_message(&e, "查询画像历史失败"))?;
+
+    tracing::debug!(
+        count = page.items.len(),
+        total = page.total,
+        "get_trait_history 完成"
+    );
+    Ok(page)
+}
+
+// =========================================================
+// 测试
+// =========================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ramaria_service::{MemorySearchItem, MemorySearchPage};
+
+    /// 搜索模式参数转换：缺省 / 空串为关键词，语义可识别，未知值拒绝。
+    #[test]
+    fn search_mode_parsing_defaults_and_rejects_unknown() {
+        assert_eq!(
+            parse_search_mode(None).expect("缺省应合法"),
+            MemorySearchMode::Keyword
+        );
+        assert_eq!(
+            parse_search_mode(Some("  ")).expect("空串应合法"),
+            MemorySearchMode::Keyword
+        );
+        assert_eq!(
+            parse_search_mode(Some("semantic")).expect("语义词应合法"),
+            MemorySearchMode::Semantic
+        );
+        let err = parse_search_mode(Some("fuzzy")).expect_err("未知模式应拒绝");
+        assert!(err.contains("fuzzy"), "{err}");
+    }
+
+    /// 搜索视图序列化：字段名为 snake_case，模式与实际降级标记透出。
+    #[test]
+    fn search_page_view_serializes_expected_shape() {
+        let page = MemorySearchPage {
+            items: vec![MemorySearchItem {
+                kind: "l1".to_string(),
+                id: "11111111-1111-1111-1111-111111111111".to_string(),
+                title: "夜间".to_string(),
+                summary: "一起去爬山".to_string(),
+                keywords: vec!["爬山".to_string(), "周末".to_string()],
+                persona_uid: Some("char-0001".to_string()),
+                occurred_at: 1_700_000_000_000,
+                score: Some(0.42),
+            }],
+            total: 1,
+            has_more: false,
+            mode: MemorySearchMode::Semantic,
+            degraded: Some("semantic_unavailable".to_string()),
+        };
+
+        let json =
+            serde_json::to_value(MemorySearchPageView::from(page)).expect("搜索视图应可序列化");
+        assert_eq!(json["mode"], "semantic");
+        assert_eq!(json["degraded"], "semantic_unavailable");
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["has_more"], false);
+        assert_eq!(json["items"][0]["kind"], "l1");
+        assert_eq!(json["items"][0]["persona_uid"], "char-0001");
+        assert_eq!(json["items"][0]["occurred_at"], 1_700_000_000_000_i64);
+        assert_eq!(json["items"][0]["score"], 0.42);
+        assert_eq!(json["items"][0]["keywords"][0], "爬山");
+    }
 }

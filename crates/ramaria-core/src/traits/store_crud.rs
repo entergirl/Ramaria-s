@@ -37,6 +37,27 @@ pub struct ProactiveDeliveryPair {
     pub responded_at: Option<i64>,
 }
 
+/// 跨表关键词搜索命中行（L1 摘要 / L2 事件 / 知识事实统一投影）。
+///
+/// 字段约定:
+/// - `kind`: 命中来源（`l1` / `l2` / `fact`）；
+/// - `id`: 来源主键（L1 uuid / L2 整数 / fact 整数，统一文本）；
+/// - `title`: 展示标题（L1 时段 / L2 事件标题 / fact 字段键，由调用方本地化）；
+/// - `summary`: 命中正文（L1 摘要 / L2 摘要 / fact 内容）；
+/// - `keywords`: 逗号分隔关键词原文（可空）；
+/// - `persona_uid`: 归属人格（无主 L1 为空）；
+/// - `occurred_at`: 排序时间（Unix 毫秒；L1 发生时间、L2 开始时间、fact 创建时间）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeywordSearchHit {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub keywords: Option<String>,
+    pub persona_uid: Option<String>,
+    pub occurred_at: i64,
+}
+
 // =========================================================
 // 存储后端抽象层
 // =========================================================
@@ -538,6 +559,44 @@ pub trait StoreCrud: Send + Sync {
             .into_iter()
             .skip(start)
             .take(end.saturating_sub(start))
+            .collect())
+    }
+
+    /// 按游标向前加载更早的消息（长会话「加载更早」）。
+    ///
+    /// 语义:
+    /// - 返回严格早于 `(before_ms, before_id)` 的一页，按 `created_at DESC, id DESC` 排序；
+    /// - `before_id` 为 `None` 时只按 `created_at < before_ms` 过滤（同毫秒记录全部返回）；
+    /// - `limit` 经 1..=1000 钳制。
+    ///
+    /// 默认实现:
+    /// - 委托 `list_messages` 全量加载后内存过滤（兼容存量实现）；
+    /// - 子 crate（ramaria-storage）覆写为游标 SQL，避免超长会话回内存。
+    async fn list_messages_before(
+        &self,
+        session_id: Uuid,
+        before_ms: i64,
+        before_id: Option<&str>,
+        limit: i64,
+    ) -> RamariaResult<Vec<Message>> {
+        let mut all = self.list_messages(session_id).await?;
+        all.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.to_string().cmp(&a.id.to_string()))
+        });
+        let limit = limit.clamp(1, 1000) as usize;
+        Ok(all
+            .into_iter()
+            .filter(|m| match before_id {
+                Some(id) => {
+                    let message_id = m.id.to_string();
+                    m.created_at < before_ms
+                        || (m.created_at == before_ms && message_id.as_str() < id)
+                }
+                None => m.created_at < before_ms,
+            })
+            .take(limit)
             .collect())
     }
 
@@ -1529,10 +1588,91 @@ pub trait StoreCrud: Send + Sync {
         ))
     }
 
+    /// 按人格读取画像变更历史（时间倒序，同一时间按写入顺序倒序）。
+    ///
+    /// 返回:
+    /// - 该人格的全部历史条目；无记录返回空列表（非错误）。
+    ///
+    /// 默认实现:
+    /// - 返回空列表（存量 mock 无需实现即可编译）；SQL 后端覆写为按表读取。
+    async fn list_trait_history_by_persona(
+        &self,
+        _persona_uid: &str,
+    ) -> RamariaResult<Vec<PersonalityTraitHistory>> {
+        Ok(Vec::new())
+    }
+
     // -- Trait Evidence (trait_id/event_id: i64) --
     async fn save_evidence(&self, e: &TraitEvidence) -> RamariaResult<i64>;
     /// `trait_id` 为 personality_traits 表的 INTEGER 主键。
     async fn list_evidence_by_trait(&self, trait_id: i64) -> RamariaResult<Vec<TraitEvidence>>;
+
+    /// 读取某条事件关联的全部证据及其特质（事件 → 画像反查）。
+    ///
+    /// 返回:
+    /// - `(证据记录, 对应特质)` 列表，按证据分数降序、证据 id 降序；
+    /// - 事件无证据时返回空列表（非错误）。
+    ///
+    /// 默认实现:
+    /// - 返回空列表（存量 mock 无需实现即可编译）；SQL 后端覆写为 JOIN 查询。
+    async fn list_evidence_by_event(
+        &self,
+        _event_id: i64,
+    ) -> RamariaResult<Vec<(TraitEvidence, PersonalityTrait)>> {
+        Ok(Vec::new())
+    }
+
+    // -- 全库关键词搜索 --
+    /// 跨 L1 摘要 / L2 事件 / 知识事实的关键词搜索（分页）。
+    ///
+    /// 参数:
+    /// - `query`: 搜索关键词（调用方已做空白与长度校验）；
+    /// - `persona`: 目标人格（`None` = 全库）；
+    /// - `limit` / `offset`: 分页（`limit` 经 1..=50 钳制）。
+    ///
+    /// 返回:
+    /// - 当前页命中行与分页前总数。
+    ///
+    /// 默认实现返回 `Unsupported`（该能力依赖 SQL 后端的关系查询）。
+    async fn keyword_search_memories(
+        &self,
+        _query: &str,
+        _persona: Option<&str>,
+        _limit: i64,
+        _offset: i64,
+    ) -> RamariaResult<(Vec<KeywordSearchHit>, usize)> {
+        Err(crate::error::RamariaError::unsupported(
+            "StoreCrud 未实现 keyword_search_memories",
+        ))
+    }
+
+    /// 只查知识事实的关键词命中（语义搜索的事实尾部补充）。
+    ///
+    /// 默认实现返回 `Unsupported`（该能力依赖 SQL 后端的关系查询）。
+    async fn keyword_search_facts(
+        &self,
+        _query: &str,
+        _persona: Option<&str>,
+        _limit: i64,
+        _offset: i64,
+    ) -> RamariaResult<Vec<KeywordSearchHit>> {
+        Err(crate::error::RamariaError::unsupported(
+            "StoreCrud 未实现 keyword_search_facts",
+        ))
+    }
+
+    /// 统计知识事实的关键词命中数（语义搜索的总数口径）。
+    ///
+    /// 默认实现返回 `Unsupported`（该能力依赖 SQL 后端的关系查询）。
+    async fn count_keyword_facts(
+        &self,
+        _query: &str,
+        _persona: Option<&str>,
+    ) -> RamariaResult<usize> {
+        Err(crate::error::RamariaError::unsupported(
+            "StoreCrud 未实现 count_keyword_facts",
+        ))
+    }
 
     // -- Persona Examples (id: i64) --
     async fn save_example(&self, e: &PersonaExample) -> RamariaResult<i64>;

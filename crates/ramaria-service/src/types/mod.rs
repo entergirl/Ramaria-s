@@ -21,6 +21,7 @@ mod keyword;
 mod memory_browse;
 mod persona;
 mod recall;
+mod search;
 mod session;
 mod setup;
 mod sticker;
@@ -52,7 +53,8 @@ pub use keyword::{
 pub use memory_browse::{
     EvidenceEventView, EvidenceL1SourceView, L1BrowsePage, L1BrowseRequest, L1MemoryView,
     L2BrowsePage, L2BrowseRequest, L2EventView, L3TraitView, PersonalityProfileView,
-    ProfileStatusView, TraitDetailView, TraitEvidenceRequest, TraitEvidenceView,
+    ProfileStatusView, TraitDetailView, TraitEvidenceRequest, TraitEvidenceView, TraitHistoryItem,
+    TraitHistoryPage, TraitHistoryRequest, TraitReverseView,
 };
 pub use persona::{
     BehaviorRuleView, DataMaturityView, DecomposeExecution, FactView, ImportWriteStats,
@@ -63,6 +65,10 @@ pub use persona::{
 };
 pub use recall::{
     RecallItem, RecallLayer, RecallMode, RecallRequest, RecallResult, RecallStats, RecallWithTrace,
+};
+pub use search::{
+    DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_CHARS, MemorySearchItem,
+    MemorySearchMode, MemorySearchPage, MemorySearchRequest,
 };
 pub use session::{
     ChannelOverviewView, HistoryMessageView, HistoryRequest, HistoryResult, SessionBrowsePage,

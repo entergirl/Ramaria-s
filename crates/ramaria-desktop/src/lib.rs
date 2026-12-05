@@ -186,6 +186,9 @@ pub fn run() {
             commands::memory::get_trait_evidence,
             commands::memory::get_profile_status,
             commands::memory::get_facts,
+            commands::memory::search_memories,
+            commands::memory::get_trait_reverse,
+            commands::memory::get_trait_history,
             // ---- Config ----
             commands::config::get_backend_config,
             commands::config::update_backend_config,

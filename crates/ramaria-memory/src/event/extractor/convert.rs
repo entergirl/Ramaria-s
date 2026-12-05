@@ -2,6 +2,7 @@
 //!
 //! 设计特点:
 //! - `parse_event_response`: 三步递进 JSON 解析（直接 → 剥离 think 标签 → 正则提取）
+//! - `parse_candidate_response`: 候选枚举解析，含括号修复后的重试
 //! - `build_event`: 从 JSON 构建 MemoryEvent，motives 过滤空串后逗号分隔存储
 //! - `format_l1_from_cluster`: 从 TopicCluster 格式化 L1 摘要（含结构化证据线索）
 //! - 仅被父模块 `extractor` 调用，方法以 `pub(super)` 对外可见
@@ -11,8 +12,8 @@ use ramaria_core::{MemoryEvent, RamariaError, RamariaResult};
 
 use super::EventExtractor;
 use super::parse::{
-    EventResponse, ExtractedEventJson, ParsedExtractionResult, parse_presentation,
-    timestamp_to_date_str,
+    CandidateJson, CandidateResponse, EventResponse, ExtractedEventJson, ParsedExtractionResult,
+    parse_presentation, timestamp_to_date_str,
 };
 
 impl<'a> EventExtractor<'a> {
@@ -105,6 +106,49 @@ impl<'a> EventExtractor<'a> {
 
         Err(RamariaError::validation(format!(
             "事件 JSON 解析失败，原始响应 {} 字符（不记录原文，防隐私泄漏）",
+            raw.chars().count()
+        )))
+    }
+
+    /// 解析候选枚举响应。
+    ///
+    /// 递进策略（与事件解析同口径）:
+    /// 1. 直接 `serde_json::from_str`
+    /// 2. 剥离 `<think>...</think>` 标签后重试
+    /// 3. 提取首个 JSON 对象或数组后重试
+    /// 4. 修复不匹配的右括号后重新提取
+    ///
+    /// 返回:
+    /// - 候选列表（可能为空数组；空数组由调用方按"无候选"降级）。
+    /// - 全部步骤失败返回 Validation 错误（不含原文，仅记长度）。
+    pub(super) fn parse_candidate_response(raw: &str) -> RamariaResult<Vec<CandidateJson>> {
+        // 步骤 1: 直接解析
+        if let Ok(response) = serde_json::from_str::<CandidateResponse>(raw) {
+            return Ok(response.into_candidates());
+        }
+
+        // 步骤 2: 剥离 think 标签
+        let stripped = crate::utils::strip_thinking(raw);
+        if stripped != raw
+            && let Ok(response) = serde_json::from_str::<CandidateResponse>(&stripped)
+        {
+            return Ok(response.into_candidates());
+        }
+
+        // 步骤 3: 提取首个 JSON 对象 / 数组
+        if let Some(candidates) = extract_candidate_json(raw) {
+            return Ok(candidates);
+        }
+
+        // 步骤 4: 修复不匹配的右括号后重新提取
+        if let Some(repaired) = crate::utils::repair_unbalanced_braces(raw)
+            && let Some(candidates) = extract_candidate_json(&repaired)
+        {
+            return Ok(candidates);
+        }
+
+        Err(RamariaError::validation(format!(
+            "候选事件 JSON 解析失败，原始响应 {} 字符（不记录原文，防隐私泄漏）",
             raw.chars().count()
         )))
     }
@@ -217,4 +261,19 @@ impl<'a> EventExtractor<'a> {
             last_accessed_at: None,
         }
     }
+}
+
+/// 从文本中提取首个可解析为候选响应的 JSON 对象或数组。
+///
+/// 说明:
+/// - LLM 可能在 JSON 前后附加说明文字，先按对象再按数组尝试；
+/// - 两种形态都交由 `CandidateResponse` 的 untagged 反序列化裁决。
+fn extract_candidate_json(text: &str) -> Option<Vec<CandidateJson>> {
+    crate::utils::extract_first_json_object(text)
+        .and_then(|segment| serde_json::from_str::<CandidateResponse>(&segment).ok())
+        .or_else(|| {
+            crate::utils::extract_first_json_array(text)
+                .and_then(|segment| serde_json::from_str::<CandidateResponse>(&segment).ok())
+        })
+        .map(CandidateResponse::into_candidates)
 }

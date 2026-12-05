@@ -637,7 +637,13 @@ describe('记忆视图', () => {
     await flushPromises()
 
     const excerptCall = calls.find((call) => call.command === 'get_session')
-    expect(excerptCall?.args).toEqual({ sessionId: 's1', limit: 3, offset: null })
+    expect(excerptCall?.args).toEqual({
+      sessionId: 's1',
+      limit: 3,
+      offset: null,
+      beforeMs: null,
+      beforeId: null,
+    })
     expect(wrapper.text()).toContain('今天路过一家新开的咖啡馆。')
     expect(wrapper.text()).toContain('消息已撤回')
     expect(wrapper.text()).not.toContain('这句已经撤回。')

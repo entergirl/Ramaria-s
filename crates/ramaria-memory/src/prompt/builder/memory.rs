@@ -6,7 +6,7 @@
 //! - 原文子段优先渲染 L1 区间片段（独立候选），无片段入选时回退 utt 话语块
 //! - 无候选时走既有预算分配与渲染（逐字段与旧路径一致，含相关记忆子段与占位）
 //! - 原文片段按相似度降序整块取舍（跳过放不下的块，不做块内截断）；桥接保最近
-//! - `build_cross_session_narrative`: 近期 L1 摘要串联为话题脉络引导句
+//! - `build_cross_session_narrative`: 近期 L1 摘要串联为话题脉络引导句（锚点按句读截断）
 //! - 无 I/O 与 LLM 依赖，纯字符串拼接
 
 use crate::prompt::layers::{LayerBudgetConfig, allocate_memory_layer_budget, take_tail};
@@ -481,7 +481,7 @@ pub fn render_utt_chunks(hits: &[UttHit], chunk_chars: usize, max_block_chars: u
 /// - 多条摘要时追加用途指令，供 LLM 判断是否顺势延续话题。
 ///
 /// 算法:
-/// - 取最近 3 条摘要，提取前 30 字符作为话题锚点。
+/// - 取最近 3 条摘要，按句读截取不超过 30 字符的话题锚点。
 /// - 反转为主题时间线（最早→最近）后以"、"串联。
 /// - 单条输出"你和对方聊过：{话题}。"；多条追加"可据此继续话题"。
 ///
@@ -498,13 +498,10 @@ pub fn build_cross_session_narrative(summaries: &[String]) -> String {
     // 取最近 3 条
     let recent: Vec<&String> = summaries.iter().take(3).collect();
 
-    // 提取每条摘要的前 30 字符作为话题锚点
+    // 提取每条摘要的话题锚点：优先在句读处收束，避免多话题混成一句
     let topics: Vec<String> = recent
         .iter()
-        .map(|s| {
-            let anchor = ramaria_core::text::truncate_chars_bare(s, 30);
-            anchor.trim().to_string()
-        })
+        .map(|s| truncate_topic_anchor(s, TOPIC_ANCHOR_MAX_CHARS))
         .collect();
 
     // 反转为主题时间线（最早→最近）
@@ -519,5 +516,81 @@ pub fn build_cross_session_narrative(summaries: &[String]) -> String {
         format!("你和对方聊过：{topic_list}。")
     } else {
         format!("你和对方聊过：{topic_list}。可据此继续话题。")
+    }
+}
+
+// =========================================================
+// 话题锚点截断
+// =========================================================
+
+/// 话题锚点字符上限。
+const TOPIC_ANCHOR_MAX_CHARS: usize = 30;
+
+/// 句末标点：优先作为锚点的收束位置。
+fn is_sentence_end(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '!' | '?')
+}
+
+/// 次级句读：无句末标点时用于收束，避免把半句带进锚点。
+fn is_clause_break(c: char) -> bool {
+    matches!(c, '；' | ';' | '，' | ',' | '、')
+}
+
+/// 清理锚点首尾空白与末尾句读，便于多条锚点以"、"串联。
+fn strip_anchor_tail(text: &str) -> String {
+    text.trim()
+        .trim_end_matches(|c: char| is_sentence_end(c) || is_clause_break(c))
+        .trim()
+        .to_string()
+}
+
+/// 按句读截取话题锚点。
+///
+/// 规则:
+/// - 字符数不超过 `max_chars` → 保留全文，仅清理末尾句读。
+/// - 超长 → 在窗口内截到最后一个句末标点之后。
+/// - 无可用句末标点 → 截到最后一个次级句读之前。
+/// - 无任何句读 → 按 `max_chars` 硬切。
+///
+/// 参数:
+/// - `text`: 原始摘要文本。
+/// - `max_chars`: 锚点字符上限。
+///
+/// 返回:
+/// - 清理末尾标点后的锚点；清理后为空时回退为硬切文本。
+fn truncate_topic_anchor(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let hard_cut: String = chars.iter().take(max_chars).collect();
+
+    let body = if chars.len() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let window = &chars[..max_chars];
+        window
+            .iter()
+            .rposition(|c| is_sentence_end(*c))
+            .filter(|index| *index > 0)
+            .map(|index| &window[..=index])
+            .or_else(|| {
+                window
+                    .iter()
+                    .rposition(|c| is_clause_break(*c))
+                    .filter(|index| *index > 0)
+                    .map(|index| &window[..index])
+            })
+            .map(|slice| slice.iter().collect())
+            .unwrap_or_else(|| hard_cut.clone())
+    };
+
+    let cleaned = strip_anchor_tail(&body);
+    if cleaned.is_empty() {
+        hard_cut
+    } else {
+        cleaned
     }
 }

@@ -185,11 +185,16 @@ pub async fn list_sessions(state: State<'_, DesktopState>) -> Result<Vec<Session
 ///
 /// 参数:
 /// - `session_id`: 会话 UUID 字符串
-/// - `limit`: 可选，每页消息条数（`None` 表示全量加载）
-/// - `offset`: 可选，分页偏移量（`None` 按 0 处理）
+/// - `limit`: 可选，每页消息条数（`None` 表示全量加载；游标路径缺省 80）
+/// - `offset`: 可选，分页偏移量（`None` 按 0 处理；游标路径忽略）
+/// - `before_ms` / `before_id`: 可选游标（任一存在即走游标路径，加载更早的一页）
 ///
 /// 返回:
 /// - SessionDetail（含消息列表、消息总数与是否还有更早消息）
+///
+/// 说明:
+/// - 游标路径返回时间正序的一页，`has_more` 表示是否还有更早消息；
+/// - 未传游标时保持既有 `limit` / `offset` 行为（全量或最新在前分页后翻正）。
 #[tauri::command]
 #[tracing::instrument(skip(state))]
 pub async fn get_session(
@@ -197,8 +202,14 @@ pub async fn get_session(
     session_id: String,
     limit: Option<i64>,
     offset: Option<i64>,
+    before_ms: Option<i64>,
+    before_id: Option<String>,
 ) -> Result<SessionDetail, String> {
     let sid = Uuid::parse_str(&session_id).map_err(|e| format!("无效的会话 ID: {}", e))?;
+
+    if before_ms.is_some() || before_id.is_some() {
+        return cursor_detail(state, sid, &session_id, before_ms, before_id, limit).await;
+    }
 
     // 会话元数据与消息页由服务层一次读取（存在性校验含在内）
     let detail = state
@@ -222,6 +233,62 @@ pub async fn get_session(
     );
 
     Ok(detail_from_view(&detail))
+}
+
+/// 游标路径：会话元数据 + 更早一页消息。
+///
+/// 说明:
+/// - `before_ms` 必须提供且为正（只给 `before_id` 无法确定时间边界）；
+/// - 元数据复用既有详情用例（只取 1 条消息），消息页由游标用例返回。
+async fn cursor_detail(
+    state: State<'_, DesktopState>,
+    sid: Uuid,
+    session_id: &str,
+    before_ms: Option<i64>,
+    before_id: Option<String>,
+    limit: Option<i64>,
+) -> Result<SessionDetail, String> {
+    let before_ms = before_ms.ok_or_else(|| "分页游标缺少时间参数".to_string())?;
+    if before_ms <= 0 {
+        return Err("分页游标时间必须为正".to_string());
+    }
+    let limit = limit.unwrap_or(80).clamp(1, 1000);
+
+    let meta = state
+        .engine
+        .session_detail(sid, Some(1), Some(0))
+        .await
+        .map_err(|e| {
+            if e.category() == "validation" {
+                format!("会话不存在: {session_id}")
+            } else {
+                format!("查询会话失败: {}", e)
+            }
+        })?;
+    let page = state
+        .engine
+        .session_messages_before(sid, before_ms, before_id, limit)
+        .await
+        .map_err(|e| crate::commands::service_error_message(&e, "加载更早消息失败"))?;
+
+    tracing::debug!(
+        session_id = %session_id,
+        message_count = page.messages.len(),
+        total_messages = page.total,
+        has_more = page.has_more,
+        "get_session 游标分页完成"
+    );
+
+    Ok(SessionDetail {
+        id: meta.id.to_string(),
+        started_at: meta.started_at.timestamp_millis(),
+        ended_at: meta.ended_at.as_ref().map(|dt| dt.timestamp_millis()),
+        persona_uid: meta.persona_uid,
+        channel: meta.channel,
+        total_messages: page.total,
+        has_more: page.has_more,
+        messages: page.messages.iter().map(message_view).collect(),
+    })
 }
 
 // =========================================================

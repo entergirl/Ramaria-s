@@ -21,6 +21,8 @@ import type {
   PersonaSummary,
   PersonalityProfile,
   ProfileStatus,
+  SearchItem,
+  TraitHistoryItem,
 } from '../core/api/dto'
 
 /** 记忆页签 */
@@ -54,6 +56,20 @@ export interface MemoryCounts {
   knowledge: number
 }
 
+/** 单个人格（或 `__all__`）的搜索缓存 */
+export interface MemorySearchCache {
+  query: string
+  mode: 'keyword' | 'semantic'
+  allPersonas: boolean
+  items: SearchItem[]
+  total: number
+  hasMore: boolean
+  degraded: string | null
+}
+
+/** 跨人格搜索的缓存键 */
+export const ALL_PERSONAS_KEY = '__all__'
+
 export const useMemoryStore = defineStore('memory', () => {
   const tab = ref<MemoryTab>('l1')
   const personaUid = ref<string | null>(null)
@@ -68,6 +84,11 @@ export const useMemoryStore = defineStore('memory', () => {
   const loading = ref(false)
   const refreshing = ref(false)
   const error = ref('')
+
+  /** 搜索缓存：键为当前人格 UID 或 `__all__` */
+  const searchCaches = ref<Record<string, MemorySearchCache>>({})
+  /** 画像更新历史缓存：键为人格 UID */
+  const historyCaches = ref<Record<string, TraitHistoryItem[]>>({})
 
   /** 当前人格的缓存数据（切人格不混用） */
   const data = computed<MemoryData | null>(() => {
@@ -149,6 +170,26 @@ export const useMemoryStore = defineStore('memory', () => {
     return saved
   }
 
+  function searchCacheKey(uid: string | null, allPersonas: boolean): string {
+    return allPersonas || !uid ? ALL_PERSONAS_KEY : uid
+  }
+
+  function searchCacheOf(uid: string | null, allPersonas: boolean): MemorySearchCache | null {
+    return searchCaches.value[searchCacheKey(uid, allPersonas)] ?? null
+  }
+
+  function setSearchCache(key: string, cache: MemorySearchCache): void {
+    searchCaches.value = { ...searchCaches.value, [key]: cache }
+  }
+
+  function historyOf(uid: string | null): TraitHistoryItem[] | null {
+    return uid ? (historyCaches.value[uid] ?? null) : null
+  }
+
+  function setHistoryCache(uid: string, items: TraitHistoryItem[]): void {
+    historyCaches.value = { ...historyCaches.value, [uid]: items }
+  }
+
   return {
     tab,
     personaUid,
@@ -161,6 +202,8 @@ export const useMemoryStore = defineStore('memory', () => {
     loading,
     refreshing,
     error,
+    searchCaches,
+    historyCaches,
     data,
     counts,
     activePersona,
@@ -170,5 +213,10 @@ export const useMemoryStore = defineStore('memory', () => {
     clearData,
     saveSnapshot,
     consumeSnapshot,
+    searchCacheKey,
+    searchCacheOf,
+    setSearchCache,
+    historyOf,
+    setHistoryCache,
   }
 })

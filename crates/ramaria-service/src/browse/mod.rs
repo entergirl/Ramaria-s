@@ -15,8 +15,10 @@
 //! - `l2_l3`：L2 事件浏览与 L3 性格标签浏览；
 //! - `profile`：L3 三层画像与画像数据状态；
 //! - `evidence`：性格标签证据链（trait → 证据 → 事件 → L1 溯源）；
+//! - `search`：全库记忆搜索（关键词 / 语义，L1 / L2 / 知识事实统一分页）；
+//! - `traits_browse`：事件 → 画像反查与画像更新历史；
 //! - `facts`：知识事实浏览（活跃事实 / 详情 / 分组与版本链）；
-//! - `session`：会话浏览（列表聚合 / 消息分页 / 详情 / 计数）；
+//! - `session`：会话浏览（列表聚合 / 消息分页 / 游标分页 / 详情 / 计数）；
 //! - `unread`：会话未读标记与汇总（标记已读 / 全局未读总数）；
 //! - `channel`：通道会话概览（活跃数与最近活动时间）；
 //! - `units`：记忆单元证据导出（单元 → 覆盖的消息 id 集合，供评测核对召回覆盖）；
@@ -28,7 +30,9 @@ mod facts;
 mod l1;
 mod l2_l3;
 mod profile;
+mod search;
 mod session;
+mod traits_browse;
 mod units;
 mod unread;
 mod view;
@@ -40,7 +44,11 @@ pub(crate) use facts::{fact_detail, facts, facts_grouped};
 pub(crate) use l1::{l1, l1_by_session};
 pub(crate) use l2_l3::{l2, l3};
 pub(crate) use profile::{personality_profile, profile_status};
-pub(crate) use session::{count_session_messages, session_detail, session_messages, sessions};
+pub(crate) use search::search_memories;
+pub(crate) use session::{
+    count_session_messages, session_detail, session_messages, session_messages_before, sessions,
+};
+pub(crate) use traits_browse::{trait_history, trait_reverse};
 pub(crate) use units::memory_unit_sources;
 pub(crate) use unread::{mark_session_read, unread_total};
 

@@ -91,6 +91,21 @@ export const useChatStore = defineStore('chat', () => {
     failedText.value = ''
   }
 
+  /** 前插更早消息：按标识去重，保持创建时间正序 */
+  function prependMessages(list: SessionMessage[]): void {
+    if (list.length === 0) {
+      return
+    }
+    const known = new Set(messages.value.map((message) => message.id))
+    const fresh = list.filter((message) => !known.has(message.id))
+    if (fresh.length === 0) {
+      return
+    }
+    messages.value = [...fresh, ...messages.value].sort(
+      (left, right) => left.created_at - right.created_at,
+    )
+  }
+
   /**
    * 发送一条文本消息。
    *
@@ -360,6 +375,7 @@ export const useChatStore = defineStore('chat', () => {
     canCompose,
     privacyNeedsConfirm,
     loadMessages,
+    prependMessages,
     send,
     appendImage,
     reconcile,

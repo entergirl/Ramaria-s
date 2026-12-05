@@ -54,12 +54,15 @@ import type {
   RuleEnabledReceipt,
   RuleEvidenceResponse,
   RuleListResponse,
+  SearchResponse,
   SendLocalImageResult,
   SessionDetail,
   SessionSummary,
   SettingItem,
   StyleStats,
   TraitEvidenceChain,
+  TraitHistoryResponse,
+  TraitReverse,
   UpdateStatus,
   VisionSupportReceipt,
 } from './dto'
@@ -136,8 +139,21 @@ export const sessionApi = {
   list() {
     return invoke<SessionSummary[]>(COMMANDS.session.list)
   },
-  get(sessionId: string, limit: number | null = null, offset: number | null = null) {
-    return invoke<SessionDetail>(COMMANDS.session.get, { sessionId, limit, offset })
+  /** 会话详情；`beforeMs/beforeId` 为向更早翻页的游标，缺省取最新一页 */
+  get(
+    sessionId: string,
+    limit: number | null = null,
+    offset: number | null = null,
+    beforeMs: number | null = null,
+    beforeId: string | null = null,
+  ) {
+    return invoke<SessionDetail>(COMMANDS.session.get, {
+      sessionId,
+      limit,
+      offset,
+      beforeMs,
+      beforeId,
+    })
   },
   create(personaUid: string | null = null) {
     return invoke<SessionSummary>(COMMANDS.session.create, { personaUid })
@@ -223,6 +239,34 @@ export const memoryApi = {
   },
   getFacts(personaUid: string) {
     return invoke<FactList>(COMMANDS.memory.getFacts, { personaUid })
+  },
+  /** 全库搜索：`personaUid` 为 null 表示跨人格；`limit/offset` 缺省由后端补 */
+  searchMemories(
+    personaUid: string | null,
+    query: string,
+    mode: 'keyword' | 'semantic',
+    limit: number | null = null,
+    offset: number | null = null,
+  ) {
+    return invoke<SearchResponse>(COMMANDS.memory.searchMemories, {
+      personaUid,
+      query,
+      mode,
+      limit,
+      offset,
+    })
+  },
+  /** 事件到画像反查：返回支持该事件的 active 特质，按权重降序 */
+  getTraitReverse(eventId: number) {
+    return invoke<TraitReverse[]>(COMMANDS.memory.getTraitReverse, { eventId })
+  },
+  /** 画像更新历史：按时间倒序，`traitId` 为 null 时取全部特质 */
+  getTraitHistory(personaUid: string, traitId: number | null = null, limit: number | null = null) {
+    return invoke<TraitHistoryResponse>(COMMANDS.memory.getTraitHistory, {
+      personaUid,
+      traitId,
+      limit,
+    })
   },
   /** 手动触发全局管线；命令返回 `"ok"` 表示后台已提交 */
   triggerPipeline() {

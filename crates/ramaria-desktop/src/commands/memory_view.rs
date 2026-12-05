@@ -282,6 +282,65 @@ pub struct ProfileStatusView {
 }
 
 // =========================================================
+// 全库搜索视图
+// =========================================================
+
+/// 全库搜索命中条目视图。
+///
+/// 字段约定:
+/// - `kind` / `id`: 来源与主键（`l1` / `l2` / `fact`）；
+/// - `keywords` 为空数组表示无关键词；
+/// - `score` 仅语义模式有值（关键词模式为空）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MemorySearchItemView {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub keywords: Vec<String>,
+    pub persona_uid: Option<String>,
+    pub occurred_at: i64,
+    pub score: Option<f64>,
+}
+
+/// 全库搜索响应视图。
+#[derive(Debug, Clone, Serialize)]
+pub struct MemorySearchPageView {
+    pub items: Vec<MemorySearchItemView>,
+    pub total: usize,
+    pub has_more: bool,
+    /// 实际执行模式（`keyword` / `semantic`）
+    pub mode: String,
+    /// 语义不可用的降级标记（`semantic_unavailable`）
+    pub degraded: Option<String>,
+}
+
+impl From<ramaria_service::MemorySearchPage> for MemorySearchPageView {
+    fn from(page: ramaria_service::MemorySearchPage) -> Self {
+        Self {
+            items: page
+                .items
+                .into_iter()
+                .map(|item| MemorySearchItemView {
+                    kind: item.kind,
+                    id: item.id,
+                    title: item.title,
+                    summary: item.summary,
+                    keywords: item.keywords,
+                    persona_uid: item.persona_uid,
+                    occurred_at: item.occurred_at,
+                    score: item.score,
+                })
+                .collect(),
+            total: page.total,
+            has_more: page.has_more,
+            mode: page.mode.as_str().to_string(),
+            degraded: page.degraded,
+        }
+    }
+}
+
+// =========================================================
 // 视图映射
 // =========================================================
 

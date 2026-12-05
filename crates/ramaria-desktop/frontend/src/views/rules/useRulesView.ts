@@ -15,7 +15,12 @@ import { computed, nextTick, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { memoryApi, rulesApi } from '../../core/api'
-import type { BehaviorRuleView, PersonaSummary, RuleEvidenceItem } from '../../core/api/dto'
+import type {
+  BehaviorRuleView,
+  PersonaSummary,
+  RuleCriteria,
+  RuleEvidenceItem,
+} from '../../core/api/dto'
 import { errorMessage } from '../../core/errors'
 import { selectPersonaUid } from '../../core/persona/select'
 import {
@@ -56,6 +61,8 @@ export function useRulesView() {
   /** 按人格缓存的规则列表（切回旧人格先出缓存） */
   const caches = ref<Record<string, BehaviorRuleView[]>>({})
   const rules = ref<BehaviorRuleView[]>([])
+  /** 后端下发的判据阈值；缺失时详情显示「未记录」 */
+  const criteria = ref<RuleCriteria | null>(null)
   const loading = ref(false)
   const refreshing = ref(false)
   const error = ref('')
@@ -180,6 +187,7 @@ export function useRulesView() {
       caches.value = { ...caches.value, [uid]: response.rules }
       if (personaUid.value === uid) {
         rules.value = response.rules
+        criteria.value = response.criteria ?? null
       }
       // 详情中目标规则已不存在（外部改动后刷新）：退回列表，避免空白详情
       const missing =
@@ -232,6 +240,7 @@ export function useRulesView() {
     }
     evidenceSeq += 1
     personaUid.value = uid
+    criteria.value = null
     pane.value = 'list'
     activeId.value = null
     evidence.value = emptyEvidence()
@@ -454,6 +463,7 @@ export function useRulesView() {
     personaUid,
     personaOpen,
     rules,
+    criteria,
     loading,
     refreshing,
     error,

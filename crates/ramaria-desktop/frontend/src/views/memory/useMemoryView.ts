@@ -4,11 +4,13 @@
  * 职责:
  * - 装载人格列表与四层浏览数据，维护人格 / 页签 / 详情的界面态
  * - 承接记忆回对话跳转、快照恢复与两类后台动作（深度处理 / 重载画像）
+ * - 编排全库搜索、画像更新历史与事件到画像的反查
  *
  * 设计特点:
  * - 五组查询经一次 `Promise.allSettled` 并发，部分失败保留可用数据
  * - 切人格先出该人格缓存再后台刷新；页签切换不触发请求
  * - 快速连续切人格时以请求序号收口，迟到结果不覆盖当前态
+ * - 搜索与历史按人格缓存，切人格退出搜索并收起历史；反查按事件 id 缓存
  * - 后台动作返回即提示，延迟刷新由定时器补一次，卸载时清理
  */
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
@@ -23,6 +25,8 @@ import type {
   ProfileStatus,
   SessionMessage,
   TraitEvidenceChain,
+  TraitHistoryItem,
+  TraitReverse,
 } from '../../core/api/dto'
 import { errorMessage } from '../../core/errors'
 import { selectPersonaUid } from '../../core/persona/select'
@@ -31,6 +35,7 @@ import { pushToast } from '../../core/toast'
 import { useAppStore } from '../../stores/app'
 import { useMemoryStore, type MemoryTab } from '../../stores/memory'
 import { usePersonaStore } from '../../stores/persona'
+import { useMemorySearch } from './useMemorySearch'
 
 /** 单会话来源摘录的装载状态 */
 export interface ExcerptState {
@@ -45,6 +50,14 @@ export interface EvidenceState {
   loading: boolean
   error: string
   chain: TraitEvidenceChain | null
+}
+
+/** 单个事件的画像反查状态 */
+export interface TraitReverseState {
+  loading: boolean
+  error: string
+  items: TraitReverse[]
+  loaded: boolean
 }
 
 /** 页签选项（含计数徽标） */
@@ -83,6 +96,10 @@ export function useMemoryView() {
   const detailId = ref<string | null>(null)
   const excerpts = ref<Record<string, ExcerptState>>({})
   const evidence = ref<Record<number, EvidenceState>>({})
+  const reverses = ref<Record<number, TraitReverseState>>({})
+  const historyOpen = ref(false)
+  const historyLoading = ref(false)
+  const historyError = ref('')
   const processing = ref(false)
   const reloadingProfile = ref(false)
   const initialized = ref(false)
@@ -129,6 +146,35 @@ export function useMemoryView() {
 
   /** 是否存在部分数据读取失败（有数据时走行内提示，不替换内容） */
   const partialError = computed(() => (store.data && store.error !== '' ? store.error : ''))
+
+  // ===== 全库搜索 =====
+
+  const search = useMemorySearch()
+  const {
+    searchOpen,
+    query: searchQuery,
+    mode: searchMode,
+    allPersonas: searchAllPersonas,
+    items: searchItems,
+    total: searchTotal,
+    hasMore: searchHasMore,
+    degraded: searchDegraded,
+    effectiveMode: searchEffectiveMode,
+    loading: searchLoading,
+    loadingMore: searchLoadingMore,
+    error: searchError,
+    hasQuery: searchHasQuery,
+    setMode: setSearchMode,
+    setAllPersonas: setSearchAllPersonas,
+    retry: retrySearch,
+    loadMore: loadMoreSearch,
+    clearQuery: clearSearchQuery,
+  } = search
+
+  /** 历史记录：取当前人格缓存，未加载时为空 */
+  const historyItems = computed<TraitHistoryItem[]>(
+    () => store.historyOf(store.personaUid) ?? [],
+  )
 
   /** 索引未就绪：浏览不受影响，只提示召回暂不包含最新记忆 */
   const degraded = computed<'index' | undefined>(() => (app.indexNotReady ? 'index' : undefined))
@@ -286,23 +332,28 @@ export function useMemoryView() {
     }
   }
 
-  /** 切换人格：清空详情与摘录缓存，装载目标人格数据 */
+  /** 切换人格：退出搜索、收起历史与详情，清反查与摘录缓存，装载目标人格数据 */
   async function choosePersona(uid: string): Promise<void> {
     if (uid === store.personaUid) {
       return
     }
+    search.close()
+    historyOpen.value = false
+    historyError.value = ''
     store.selectPersona(uid)
     detailId.value = null
     excerpts.value = {}
     evidence.value = {}
+    reverses.value = {}
     await loadData()
     personaOpen.value = false
   }
 
-  /** 切换页签：收起详情，不触发请求 */
+  /** 切换页签：收起详情与更新历史，不触发请求 */
   function switchTab(tab: string): void {
     store.setTab(tab as MemoryTab)
     detailId.value = null
+    historyOpen.value = false
   }
 
   /** 展开 / 收起卡片详情（同时只开一张） */
@@ -384,6 +435,122 @@ export function useMemoryView() {
         },
       }
     }
+  }
+
+  // ===== 全库搜索 =====
+
+  /** 打开搜索：收起详情与历史，恢复该人格的搜索结果缓存 */
+  function toggleSearch(): void {
+    if (!searchOpen.value) {
+      detailId.value = null
+      closeHistory()
+    }
+    search.toggle()
+  }
+
+  function closeSearch(): void {
+    search.close()
+  }
+
+  // ===== 画像更新历史 =====
+
+  /** 装载画像更新历史（按人格缓存；`force` 用于失败重试） */
+  async function loadHistory(force = false): Promise<void> {
+    const uid = store.personaUid
+    if (!uid || (store.historyOf(uid) !== null && !force)) {
+      return
+    }
+    historyLoading.value = true
+    historyError.value = ''
+    try {
+      const response = await memoryApi.getTraitHistory(uid, null, 200)
+      store.setHistoryCache(uid, response.items)
+    } catch (failure) {
+      historyError.value = errorMessage(failure, '更新历史读取失败')
+    } finally {
+      historyLoading.value = false
+    }
+  }
+
+  /** 展开 / 收起更新历史；首次展开懒加载 */
+  async function toggleHistory(): Promise<void> {
+    if (historyOpen.value) {
+      historyOpen.value = false
+      return
+    }
+    historyOpen.value = true
+    await loadHistory()
+  }
+
+  async function retryHistory(): Promise<void> {
+    await loadHistory(true)
+  }
+
+  function closeHistory(): void {
+    historyOpen.value = false
+  }
+
+  // ===== 事件到画像的反查 =====
+
+  /** 展开事件详情并装载画像反查 */
+  async function toggleEvent(eventId: number): Promise<void> {
+    const id = `l2:${eventId}`
+    if (detailId.value === id) {
+      detailId.value = null
+      return
+    }
+    detailId.value = id
+    await loadReverse(eventId)
+  }
+
+  /** 装载事件反查（按事件 id 缓存，失败可重试） */
+  async function loadReverse(eventId: number, force = false): Promise<void> {
+    const current = reverses.value[eventId]
+    if (!force && (current?.loading || current?.loaded)) {
+      return
+    }
+    reverses.value = {
+      ...reverses.value,
+      [eventId]: { loading: true, error: '', items: [], loaded: false },
+    }
+    try {
+      const items = await memoryApi.getTraitReverse(eventId)
+      reverses.value = {
+        ...reverses.value,
+        [eventId]: { loading: false, error: '', items, loaded: true },
+      }
+    } catch (failure) {
+      reverses.value = {
+        ...reverses.value,
+        [eventId]: {
+          loading: false,
+          error: errorMessage(failure, '特质反查读取失败'),
+          items: [],
+          loaded: false,
+        },
+      }
+    }
+  }
+
+  async function retryReverse(eventId: number): Promise<void> {
+    await loadReverse(eventId, true)
+  }
+
+  /** 从事件跳到对应特质的证据链；目标不在当前画像时只提示不跳转 */
+  async function jumpToTrait(traitId: number): Promise<void> {
+    const profile = store.data?.profile
+    const hit = profile
+      ? [...profile.base, ...profile.primary, ...profile.accent].find(
+          (trait) => trait.id === traitId,
+        )
+      : null
+    if (!hit) {
+      pushToast({ tone: 'warn', message: '该特质不在当前画像中，可能已失效' })
+      return
+    }
+    switchTab('l3')
+    detailId.value = `l3:${traitId}`
+    await loadEvidence(traitId)
   }
 
   /** 查看对话：保存快照后带会话参数跳到对话视图 */
@@ -506,6 +673,24 @@ export function useMemoryView() {
     detailId,
     excerpts,
     evidence,
+    reverses,
+    historyOpen,
+    historyLoading,
+    historyError,
+    historyItems,
+    searchOpen,
+    searchQuery,
+    searchMode,
+    searchAllPersonas,
+    searchItems,
+    searchTotal,
+    searchHasMore,
+    searchDegraded,
+    searchEffectiveMode,
+    searchLoading,
+    searchLoadingMore,
+    searchError,
+    searchHasQuery,
     processing,
     reloadingProfile,
     workbench,
@@ -523,8 +708,21 @@ export function useMemoryView() {
     switchTab,
     toggleDetail,
     toggleTrait,
+    toggleEvent,
     loadExcerpt,
     loadEvidence,
+    loadReverse,
+    retryReverse,
+    jumpToTrait,
+    toggleHistory,
+    retryHistory,
+    toggleSearch,
+    closeSearch,
+    setSearchMode,
+    setSearchAllPersonas,
+    retrySearch,
+    loadMoreSearch,
+    clearSearchQuery,
     openChat,
     openSettings,
     deepProcess,

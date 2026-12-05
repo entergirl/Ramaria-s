@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use ramaria_core::error::{RamariaError, RamariaResult};
 use ramaria_core::keyword::{KeywordPoolRow, PendingAliasRow};
-use ramaria_core::traits::{ProactiveDeliveryPair, StoreCrud};
+use ramaria_core::traits::{KeywordSearchHit, ProactiveDeliveryPair, StoreCrud};
 use ramaria_core::types::{
     AttachmentStatus, ChannelBinding, ClusterSnapshot, EventBatchWrite, EventRelation, EventSource,
     MemoryEvent, MemoryL1, Message, MessageAttachment, Persona, PersonaEventAggregate,
@@ -178,6 +178,16 @@ impl StoreCrud for SqliteStorage {
         offset: i64,
     ) -> RamariaResult<Vec<Message>> {
         repo::messages::list_by_session_paginated(&self.pool, session_id, limit, offset).await
+    }
+    /// 覆写为游标 SQL（同毫秒按 id 文本降序，严格早于游标）。
+    async fn list_messages_before(
+        &self,
+        session_id: Uuid,
+        before_ms: i64,
+        before_id: Option<&str>,
+        limit: i64,
+    ) -> RamariaResult<Vec<Message>> {
+        repo::messages::list_before(&self.pool, session_id, before_ms, before_id, limit).await
     }
     async fn list_messages_by_persona(&self, persona_uid: &str) -> RamariaResult<Vec<Message>> {
         repo::messages::list_by_persona(&self.pool, persona_uid).await
@@ -654,12 +664,54 @@ impl StoreCrud for SqliteStorage {
     async fn append_trait_history(&self, entry: &PersonalityTraitHistory) -> RamariaResult<i64> {
         repo::traits::append_history(&self.pool, entry).await
     }
+    /// 覆写为按人格读取历史表（时间倒序、id 倒序）。
+    async fn list_trait_history_by_persona(
+        &self,
+        persona_uid: &str,
+    ) -> RamariaResult<Vec<PersonalityTraitHistory>> {
+        repo::traits::list_history_by_persona(&self.pool, persona_uid).await
+    }
 
     async fn save_evidence(&self, e: &TraitEvidence) -> RamariaResult<i64> {
         repo::traits::save_evidence(&self.pool, e).await
     }
     async fn list_evidence_by_trait(&self, trait_id: i64) -> RamariaResult<Vec<TraitEvidence>> {
         repo::traits::list_evidence_by_trait(&self.pool, trait_id).await
+    }
+    /// 覆写为证据与特质的 JOIN 查询（事件 → 画像反查）。
+    async fn list_evidence_by_event(
+        &self,
+        event_id: i64,
+    ) -> RamariaResult<Vec<(TraitEvidence, PersonalityTrait)>> {
+        repo::traits::list_evidence_by_event(&self.pool, event_id).await
+    }
+    /// 覆写为三表 UNION 的关键词搜索（L1 / L2 / 事实）。
+    async fn keyword_search_memories(
+        &self,
+        query: &str,
+        persona: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RamariaResult<(Vec<KeywordSearchHit>, usize)> {
+        repo::search::keyword_search(&self.pool, query, persona, limit, offset).await
+    }
+    /// 覆写为知识事实单表关键词查询（语义搜索的事实尾部补充）。
+    async fn keyword_search_facts(
+        &self,
+        query: &str,
+        persona: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RamariaResult<Vec<KeywordSearchHit>> {
+        repo::search::keyword_fact_hits(&self.pool, query, persona, limit, offset).await
+    }
+    /// 覆写为知识事实单表命中计数（语义搜索的总数口径）。
+    async fn count_keyword_facts(
+        &self,
+        query: &str,
+        persona: Option<&str>,
+    ) -> RamariaResult<usize> {
+        repo::search::count_keyword_facts(&self.pool, query, persona).await
     }
 
     // =========================================================

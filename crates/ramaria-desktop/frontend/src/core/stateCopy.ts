@@ -90,6 +90,33 @@ const COPY: Record<string, StateCopy> = {
     description: '已形成的记忆可正常浏览；构建期间召回暂不含最新记忆。',
     action: '去设置',
   },
+  'memory.search.guide': {
+    title: '搜索全部记忆',
+    description: '输入关键词，检索摘要、事件与知识。',
+  },
+  'memory.search.empty': {
+    title: '没有匹配的记忆',
+    description: '换个关键词，或清除筛选条件。',
+    action: '清除筛选',
+  },
+  'memory.search.error': {
+    title: '搜索未完成',
+    description: '读取本地数据库时出错，浏览与其它功能不受影响。',
+    action: '重试',
+  },
+  'memory.search.semantic_unavailable': {
+    title: '暂时无法语义搜索',
+    description: '已按关键词显示结果；检查嵌入模型后可恢复语义搜索。',
+    action: '去设置',
+  },
+  'memory.history.empty': {
+    title: '未记录',
+    description: '画像更新后，新增、更新与废弃会记录在这里。',
+  },
+  'memory.reverse.empty': {
+    title: '未记录',
+    description: '这个事件还没有关联到当前生效的特质。',
+  },
 
   // ---- persona ----
   'persona.empty.no-data': {

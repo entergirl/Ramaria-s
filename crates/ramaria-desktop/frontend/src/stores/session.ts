@@ -8,6 +8,7 @@
  *
  * 设计特点:
  * - 打开会话即标记已读，未读计数就地清零，不重取列表
+ * - 首屏只取最新一页，向更早翻页以最旧消息为游标，不整表加载
  * - 主动消息只做未读自增，不重建列表
  * - 打开失败保留上一次详情，避免界面闪空
  * - 新建会话直接以摘要构造详情，少一次往返
@@ -19,9 +20,13 @@ import { computed, ref } from 'vue'
 import { configApi, personaApi, sessionApi } from '../core/api'
 import type { PersonaFull, SessionDetail, SessionSummary } from '../core/api/dto'
 import { errorMessage } from '../core/errors'
+import { useChatStore } from './chat'
 
 /** 设置键：默认对话人格（人格页「设为默认对话人格」写入） */
 const SETTING_DEFAULT_PERSONA = 'default_persona_uid'
+
+/** 会话详情每页条数：首屏与「加载更早」同页大小 */
+const DETAIL_PAGE = 80
 
 export const useSessionStore = defineStore('session', () => {
   const items = ref<SessionSummary[]>([])
@@ -29,7 +34,12 @@ export const useSessionStore = defineStore('session', () => {
   const active = ref<SessionDetail | null>(null)
   const loadingList = ref(false)
   const loadingDetail = ref(false)
+  const loadingOlder = ref(false)
   const error = ref('')
+  /** 当前详情最旧一条消息的游标；无消息时为 null */
+  const oldestCursor = ref<{ ms: number; id: string } | null>(null)
+  /** 是否还有更早的消息 */
+  const hasMore = ref(false)
 
   const personas = ref<PersonaFull[]>([])
   const personasLoaded = ref(false)
@@ -174,9 +184,10 @@ export const useSessionStore = defineStore('session', () => {
     loadingDetail.value = true
     error.value = ''
     try {
-      const detail = await sessionApi.get(sessionId)
+      const detail = await sessionApi.get(sessionId, DETAIL_PAGE)
       active.value = detail
       activeId.value = detail.id
+      syncCursor(detail)
       await markRead(detail.id)
       return detail
     } catch (failure) {
@@ -184,6 +195,42 @@ export const useSessionStore = defineStore('session', () => {
       return null
     } finally {
       loadingDetail.value = false
+    }
+  }
+
+  /** 以详情首条消息重置游标；没有消息时不再向上取页 */
+  function syncCursor(detail: SessionDetail): void {
+    const first = detail.messages[0]
+    oldestCursor.value = first ? { ms: first.created_at, id: first.id } : null
+    hasMore.value = detail.has_more && detail.messages.length > 0
+  }
+
+  /** 加载更早一页：以最旧消息为游标，成功时把消息交给 chat 列表前插 */
+  async function loadOlder(): Promise<boolean> {
+    const id = activeId.value
+    const cursor = oldestCursor.value
+    if (!id || !cursor || !hasMore.value || loadingOlder.value) {
+      return false
+    }
+    loadingOlder.value = true
+    error.value = ''
+    try {
+      const page = await sessionApi.get(id, DETAIL_PAGE, null, cursor.ms, cursor.id)
+      if (activeId.value !== id) {
+        return false
+      }
+      const first = page.messages[0]
+      if (first) {
+        oldestCursor.value = { ms: first.created_at, id: first.id }
+      }
+      hasMore.value = page.has_more && page.messages.length > 0
+      useChatStore().prependMessages(page.messages)
+      return true
+    } catch (failure) {
+      error.value = errorMessage(failure, '更早消息读取失败')
+      return false
+    } finally {
+      loadingOlder.value = false
     }
   }
 
@@ -213,6 +260,8 @@ export const useSessionStore = defineStore('session', () => {
       messages: [],
     }
     activeId.value = summary.id
+    oldestCursor.value = null
+    hasMore.value = false
   }
 
   async function markRead(sessionId: string): Promise<void> {
@@ -241,6 +290,8 @@ export const useSessionStore = defineStore('session', () => {
   function clearActive(): void {
     active.value = null
     activeId.value = null
+    oldestCursor.value = null
+    hasMore.value = false
   }
 
   return {
@@ -249,7 +300,10 @@ export const useSessionStore = defineStore('session', () => {
     active,
     loadingList,
     loadingDetail,
+    loadingOlder,
     error,
+    oldestCursor,
+    hasMore,
     personas,
     personasLoaded,
     personasError,
@@ -273,6 +327,7 @@ export const useSessionStore = defineStore('session', () => {
     clearDraft,
     loadList,
     open,
+    loadOlder,
     create,
     applySummary,
     markRead,

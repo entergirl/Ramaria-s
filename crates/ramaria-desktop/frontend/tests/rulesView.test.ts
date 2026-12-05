@@ -18,6 +18,7 @@ import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import type {
   BehaviorRuleView,
   PersonaSummary,
+  RuleCriteria,
   RuleEvidenceItem,
 } from '../src/core/api/dto'
 import { setTauriRuntime, type TauriRuntime } from '../src/core/transport'
@@ -99,6 +100,7 @@ interface RuntimeConfig {
   failOnce?: string[]
   failAlways?: string[]
   holdPersonas?: boolean
+  criteria?: RuleCriteria | null
 }
 
 interface RecordedCall {
@@ -140,7 +142,12 @@ function makeRuntime(config: RuntimeConfig = {}): {
           case 'list_rules': {
             const uid = (args.personaUid as string | null) ?? null
             const list = rulesOf(uid)
-            return { persona_uid: uid ?? 'rama-0001', total: list.length, rules: list }
+            return {
+              persona_uid: uid ?? 'rama-0001',
+              total: list.length,
+              rules: list,
+              criteria: config.criteria ?? null,
+            }
           }
           case 'set_rule_enabled':
             return { id: args.ruleId, enabled: args.enabled }
@@ -549,6 +556,41 @@ describe('规则详情与证据', () => {
     await button(wrapper, '规则').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('共 1 条')
+    wrapper.unmount()
+  })
+
+  it('判据理由展示结构化字段与阈值', async () => {
+    const { wrapper } = await mountRules({
+      criteria: {
+        min_evidence: 5,
+        min_n_eff: 12,
+        valence_std_limit: 0.35,
+        theta_route: 0.68,
+      },
+    })
+
+    await button(wrapper, '详情').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('判据理由')
+    expect(wrapper.text()).toContain('夜间、边界、工作')
+    expect(wrapper.text()).toContain('簇规模')
+    expect(wrapper.text()).toContain('+0.12 ± 0.08')
+    expect(wrapper.text()).toContain('≥ 5')
+    expect(wrapper.text()).toContain('n_eff ≥ 12')
+    expect(wrapper.text()).toContain('σ ≤ 0.35')
+    expect(wrapper.text()).toContain('θ ≥ 0.68')
+    expect(wrapper.text()).toContain('置信度 0.91 · 稳定性 0.80 · 强度 0.42')
+    expect(wrapper.text()).not.toContain('阈值未记录')
+    wrapper.unmount()
+  })
+
+  it('判据阈值缺失时标未记录', async () => {
+    const { wrapper } = await mountRules()
+
+    await button(wrapper, '详情').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('阈值未记录')
     wrapper.unmount()
   })
 

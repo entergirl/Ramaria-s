@@ -10,6 +10,7 @@
 
 use crate::DesktopState;
 use ramaria_core::behavior::BehaviorRule;
+use ramaria_core::config::BehaviorConfig;
 use ramaria_service::RuleEvidenceItem;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -19,13 +20,46 @@ use tauri::State;
 // 前端展示结构体
 // =========================================================
 
-/// 规则列表响应（含按 persona 过滤后总数）。
+/// 行为判据阈值视图（前端展示用，取值来自运行时配置）。
+///
+/// 字段约定:
+/// - 仅暴露结构化数值阈值，不含规则原文与提示词。
+/// - 每项含义与 `BehaviorConfig` 同名配置项一致。
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleCriteriaView {
+    pub min_evidence: usize,
+    pub min_n_eff: usize,
+    pub valence_std_limit: f64,
+    pub theta_route: f64,
+}
+
+impl RuleCriteriaView {
+    /// 从行为层配置提取判据阈值。
+    ///
+    /// 参数:
+    /// - `behavior`: 运行时行为层配置快照。
+    ///
+    /// 返回:
+    /// - 仅含四项阈值的前端视图。
+    fn from_behavior(behavior: &BehaviorConfig) -> Self {
+        Self {
+            min_evidence: behavior.min_evidence,
+            min_n_eff: behavior.min_n_eff,
+            valence_std_limit: behavior.valence_std_limit,
+            theta_route: behavior.theta_route,
+        }
+    }
+}
+
+/// 规则列表响应（含按 persona 过滤后总数与判据阈值）。
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleListResponse {
     pub persona_uid: String,
     pub total: usize,
     /// 规则序列化列表（字段与 BehaviorRule serde 一致，snake_case）
     pub rules: Vec<JsonValue>,
+    /// 判据阈值（运行时配置，供前端展示四项行为阈值）
+    pub criteria: RuleCriteriaView,
 }
 
 /// 规则证据链响应。
@@ -84,12 +118,14 @@ pub async fn list_rules(
         .map_err(|e| crate::commands::service_error_message(&e, "查询行为规则失败"))?;
 
     let rules_json: Vec<JsonValue> = rules.iter().map(rule_to_json).collect();
+    let criteria = RuleCriteriaView::from_behavior(&state.engine.config().behavior);
     tracing::debug!(persona_uid = %persona_uid, total = rules_json.len(), "list_rules 完成");
 
     Ok(RuleListResponse {
         persona_uid,
         total: rules_json.len(),
         rules: rules_json,
+        criteria,
     })
 }
 
@@ -260,5 +296,31 @@ mod tests {
             updated_at: 0,
         };
         assert_eq!(rule_to_json(&rule)["reaction"], JsonValue::Null);
+    }
+
+    // 判据阈值视图取自配置，且只含四项结构化字段
+    #[test]
+    fn rule_criteria_reflects_config_and_exposes_only_thresholds() {
+        let behavior = BehaviorConfig {
+            min_evidence: 7,
+            min_n_eff: 9,
+            valence_std_limit: 0.25,
+            theta_route: 0.71,
+            ..BehaviorConfig::default()
+        };
+
+        let json = serde_json::to_value(RuleCriteriaView::from_behavior(&behavior))
+            .expect("criteria 应可序列化");
+
+        assert_eq!(json["min_evidence"], 7);
+        assert_eq!(json["min_n_eff"], 9);
+        assert_eq!(json["valence_std_limit"], 0.25);
+        assert_eq!(json["theta_route"], 0.71);
+
+        let obj = json.as_object().expect("criteria 应为 JSON 对象");
+        assert_eq!(obj.len(), 4, "只暴露四项阈值字段");
+        for banned in ["reaction", "avoid", "prompt", "template", "text"] {
+            assert!(!obj.contains_key(banned), "不应暴露 {banned}");
+        }
     }
 }

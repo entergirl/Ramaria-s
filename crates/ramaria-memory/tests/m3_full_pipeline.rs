@@ -69,6 +69,59 @@ const MOCK_LLM_RESPONSE: &str = r#"{
   ]
 }"#;
 
+/// 构造两阶段 mock：按「候选枚举 + 字段展开」成对入队，逐簇消费。
+///
+/// 说明:
+/// - 队列耗尽后回退空回复（候选解析失败 → 降级），异常多出的调用会被
+///   `call_count` 断言暴露，而不是静默复用上一条响应。
+fn two_phase_llm(pairs: &[(&str, &str)]) -> MockLlm {
+    let llm = MockLlm::new("");
+    let mut queue = Vec::with_capacity(pairs.len() * 2);
+    for (candidates, expansion) in pairs {
+        queue.push(candidates.to_string());
+        queue.push(expansion.to_string());
+    }
+    llm.set_responses(queue);
+    llm
+}
+
+/// 构造候选枚举响应：来源序号按条目位置轮转到 1..=5。
+fn candidates_json(entries: &[(&str, &str, f64)]) -> String {
+    let items: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (title, summary, confidence))| {
+            format!(
+                r#"{{"title":"{title}","summary":"{summary}","source_l1_indexes":[{}],"confidence":{confidence}}}"#,
+                i % 5 + 1
+            )
+        })
+        .collect();
+    format!(r#"{{"candidates":[{}]}}"#, items.join(","))
+}
+
+/// 构造字段展开响应：事件数由入参决定，motives 非空、attitude 为空（避免额外 paraphrase 调用）。
+fn expansion_json(entries: &[(&str, &str)]) -> String {
+    let events: Vec<String> = entries
+        .iter()
+        .map(|(title, summary)| {
+            format!(
+                r#"{{"title":"{title}","summary":"{summary}","keywords":"测试,事件","confidence":0.8,"salience":0.5,"valence":0.0,"presentation":"objective","share":0.5,"attitude":null,"motives":["归属"]}}"#
+            )
+        })
+        .collect();
+    format!(r#"{{"events":[{}]}}"#, events.join(","))
+}
+
+/// 与 `MOCK_LLM_RESPONSE` 对应的候选枚举响应（3 条候选，供按位置展开）。
+const MOCK_CANDIDATES_RESPONSE: &str = r#"{
+  "candidates": [
+    {"title": "项目延期讨论", "summary": "用户讨论项目延期安排，需求变更频繁。", "source_l1_indexes": [1, 2], "confidence": 0.8},
+    {"title": "跑步计划", "summary": "用户制定每周三次的晨跑计划。", "source_l1_indexes": [3], "confidence": 0.7},
+    {"title": "餐厅推荐", "summary": "用户分享周末去过的餐厅。", "source_l1_indexes": [4], "confidence": 0.9}
+  ]
+}"#;
+
 /// 构造 3 主题 × 17 条 = 51 条未吸收 L1（跨主题关键词无交集）。
 async fn seed_l1s(storage: &impl StorageBackend, session_id: Uuid, persona_uid: &str) -> Vec<Uuid> {
     let topics: [(&str, &[&str]); 3] = [
@@ -148,10 +201,14 @@ async fn full_pipeline_extracts_events_with_motives_and_relations() {
             .collect::<Vec<_>>(),
     );
 
-    // EventExtractor + ContextRetriever
-    let llm = MockLlm::new(MOCK_LLM_RESPONSE);
+    // EventExtractor + ContextRetriever（3 个主题簇，每簇一次候选 + 一次展开）
+    let llm = two_phase_llm(&[
+        (MOCK_CANDIDATES_RESPONSE, MOCK_LLM_RESPONSE),
+        (MOCK_CANDIDATES_RESPONSE, MOCK_LLM_RESPONSE),
+        (MOCK_CANDIDATES_RESPONSE, MOCK_LLM_RESPONSE),
+    ]);
     let config = EventExtractorConfig {
-        // 每簇最多 5 个事件，relations 索引引用 events 数组（2 条事件 + 3 条关系安全）
+        // 每簇最多 5 个事件，relations 索引引用 events 数组（3 条事件 + 3 条关系安全）
         max_events: 5,
         ..EventExtractorConfig::default()
     };
@@ -162,6 +219,8 @@ async fn full_pipeline_extracts_events_with_motives_and_relations() {
         .extract_events(&persona_uid)
         .await
         .expect("事件提取失败");
+
+    assert_eq!(llm.call_count(), 6, "每簇应两次调用（候选枚举 + 字段展开）");
 
     // 1) 事件已提取且 motives 非空
     assert!(!events.is_empty(), "应提取到事件");
@@ -285,7 +344,7 @@ async fn llm_failure_degrades_to_builtin_event() {
             .unwrap();
     }
 
-    // 非法 JSON → parse 失败 → degrade_cluster
+    // 非法 JSON → 候选枚举解析失败 → degrade_cluster（不进入展开阶段）
     let llm = MockLlm::new("这不是 JSON");
     let mut extractor = EventExtractor::new(&llm, &storage, EventExtractorConfig::default());
     let events = extractor
@@ -293,6 +352,7 @@ async fn llm_failure_degrades_to_builtin_event() {
         .await
         .expect("降级路径不应失败");
     assert!(!events.is_empty(), "降级应产出内置事件");
+    assert_eq!(llm.call_count(), 1, "候选阶段失败后不再发起展开调用");
 }
 
 // =========================================================
@@ -472,7 +532,11 @@ async fn l2_fingerprint_similar_event_deduped() {
         }
       ]
     }"#;
-    let llm = MockLlm::new(DUP_LLM_RESPONSE);
+    let llm = {
+        let candidates =
+            candidates_json(&[("项目延期", "用户讨论项目延期安排，需求变更频繁。", 0.8)]);
+        two_phase_llm(&[(candidates.as_str(), DUP_LLM_RESPONSE)])
+    };
     let mut extractor = EventExtractor::new(&llm, &storage, EventExtractorConfig::default());
 
     let events = extractor
@@ -540,7 +604,14 @@ async fn l2_relations_remap_after_partial_dedup_skip() {
         {"from_index":1,"to_index":2,"kind":"Timeline","weight":0.4,"detail":"先失眠后计划"}
       ]
     }"#;
-    let llm = MockLlm::new(RSP);
+    let llm = {
+        let candidates = candidates_json(&[
+            ("项目上线", "用户推动项目如期上线，团队协作顺利。", 0.85),
+            ("失眠加重", "用户因连续加班出现失眠症状，情绪低落。", 0.8),
+            ("晨跑计划", "用户打算每周晨跑三次改善状态。", 0.7),
+        ]);
+        two_phase_llm(&[(candidates.as_str(), RSP)])
+    };
     let mut extractor = EventExtractor::new(&llm, &storage, EventExtractorConfig::default());
 
     let events = extractor
@@ -614,7 +685,10 @@ async fn extract_event_time_range_uses_occurred_at() {
         storage.save_memory_l1(&l1).await.expect("保存 L1 失败");
     }
 
-    let llm = MockLlm::new(SINGLE_EVENT_RESPONSE);
+    let llm = {
+        let candidates = candidates_json(&[("项目讨论", "用户讨论了项目安排。", 0.8)]);
+        two_phase_llm(&[(candidates.as_str(), SINGLE_EVENT_RESPONSE)])
+    };
     // 触发条件 A 禁用（count=100），条件 B 按发生时间年龄（30 天）触发
     let config = EventExtractorConfig {
         trigger_count: 100,
@@ -693,7 +767,10 @@ async fn extract_trigger_uses_occurred_at_age() {
         l1.occurred_at = Some(now);
         storage2.save_memory_l1(&l1).await.expect("保存 L1 失败");
     }
-    let llm2 = MockLlm::new(SINGLE_EVENT_RESPONSE);
+    let llm2 = {
+        let candidates = candidates_json(&[("项目讨论", "用户讨论了项目安排。", 0.8)]);
+        two_phase_llm(&[(candidates.as_str(), SINGLE_EVENT_RESPONSE)])
+    };
     let config2 = EventExtractorConfig {
         trigger_count: 100,
         ..EventExtractorConfig::default()
@@ -704,4 +781,182 @@ async fn extract_trigger_uses_occurred_at_age() {
         .await
         .expect("提取应成功");
     assert!(events2.is_empty(), "发生时间年龄 0 < 7 天不应触发");
+}
+
+// =========================================================
+// 两阶段契约：候选枚举（不设上限）→ 代码选择 → 字段展开
+// =========================================================
+
+/// 预置 5 条同主题未吸收 L1（构成单簇）。
+async fn seed_single_cluster(storage: &impl StorageBackend, session_id: Uuid, persona_uid: &str) {
+    for i in 0..5 {
+        storage
+            .save_memory_l1(&make_l1(
+                session_id,
+                &format!("工作讨论{i}"),
+                "工作,项目",
+                persona_uid,
+                0.5,
+                now_ms() - 60_000 + i as i64 * 1000,
+            ))
+            .await
+            .expect("保存 L1 失败");
+    }
+}
+
+/// 7 条候选 → 选中 5 条展开入库；全链路仅两次 LLM 调用。
+#[tokio::test]
+async fn two_phase_extracts_five_events_from_seven_candidates() {
+    let storage = mem_storage().await;
+    let persona_uid = create_persona(&storage, "char-seven", "七候选角色").await;
+    let session = create_session(&storage, Some(&persona_uid)).await;
+    seed_single_cluster(&storage, session.id, &persona_uid).await;
+
+    let candidates = candidates_json(&[
+        ("候选一", "第一条候选描述", 0.9),
+        ("候选二", "第二条候选描述", 0.8),
+        ("候选三", "第三条候选描述", 0.7),
+        ("候选四", "第四条候选描述", 0.6),
+        ("候选五", "第五条候选描述", 0.5),
+        ("候选六", "第六条候选描述", 0.4),
+        ("候选七", "第七条候选描述", 0.3),
+    ]);
+    let expansion = expansion_json(&[
+        ("候选一", "第一条事件描述"),
+        ("候选二", "第二条事件描述"),
+        ("候选三", "第三条事件描述"),
+        ("候选四", "第四条事件描述"),
+        ("候选五", "第五条事件描述"),
+    ]);
+    let llm = two_phase_llm(&[(candidates.as_str(), expansion.as_str())]);
+    let mut extractor = EventExtractor::new(&llm, &storage, EventExtractorConfig::default());
+
+    let events = extractor
+        .extract_events(&persona_uid)
+        .await
+        .expect("两阶段提取成功");
+
+    assert_eq!(events.len(), 5, "7 条候选应按上限截断为 5 条事件");
+    assert_eq!(llm.call_count(), 2, "候选 + 展开各一次");
+    let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec!["候选一", "候选二", "候选三", "候选四", "候选五"]
+    );
+    let remaining = storage
+        .list_unabsorbed_l1(&persona_uid)
+        .await
+        .expect("查询未吸收 L1 失败");
+    assert!(remaining.is_empty(), "本簇 L1 应全部标记 absorbed");
+}
+
+/// 展开只返回 3 条（少于 5 条选中）→ 3 条完整 + 2 条候选骨架 fallback。
+#[tokio::test]
+async fn partial_expansion_uses_fallback_for_unmatched_candidates() {
+    let storage = mem_storage().await;
+    let persona_uid = create_persona(&storage, "char-partial", "部分展开角色").await;
+    let session = create_session(&storage, Some(&persona_uid)).await;
+    seed_single_cluster(&storage, session.id, &persona_uid).await;
+
+    let candidates = candidates_json(&[
+        ("候选一", "第一条候选描述", 0.9),
+        ("候选二", "第二条候选描述", 0.8),
+        ("候选三", "第三条候选描述", 0.7),
+        ("候选四", "第四条候选描述", 0.6),
+        ("候选五", "第五条候选描述", 0.5),
+    ]);
+    let expansion = expansion_json(&[
+        ("候选一", "第一条事件描述"),
+        ("候选二", "第二条事件描述"),
+        ("候选三", "第三条事件描述"),
+    ]);
+    let llm = two_phase_llm(&[(candidates.as_str(), expansion.as_str())]);
+    let mut extractor = EventExtractor::new(&llm, &storage, EventExtractorConfig::default());
+
+    let events = extractor
+        .extract_events(&persona_uid)
+        .await
+        .expect("部分展开不应失败");
+
+    assert_eq!(events.len(), 5, "每条选中候选都应落一条事件");
+    let with_motives = events
+        .iter()
+        .filter(|e| e.motives.as_deref().is_some_and(|m| !m.trim().is_empty()))
+        .count();
+    assert_eq!(with_motives, 3, "3 条完整展开事件应含 motives");
+
+    let fallback: Vec<&ramaria_core::types::MemoryEvent> =
+        events.iter().filter(|e| e.motives.is_none()).collect();
+    assert_eq!(fallback.len(), 2, "未匹配候选应合成事件");
+    assert!(fallback.iter().any(|e| e.title == "候选四"));
+    assert!(fallback.iter().any(|e| e.title == "候选五"));
+    let candidate_four = fallback.iter().find(|e| e.title == "候选四").unwrap();
+    assert!(
+        (candidate_four.confidence - 0.6).abs() < f64::EPSILON,
+        "fallback 事件置信度应取候选值"
+    );
+    assert!(
+        candidate_four.attitude.is_none(),
+        "fallback 事件其余字段走默认值"
+    );
+}
+
+/// 展开返回垃圾 → 5 条候选全部走 fallback，不整簇丢弃。
+#[tokio::test]
+async fn garbage_expansion_falls_back_for_all_candidates() {
+    let storage = mem_storage().await;
+    let persona_uid = create_persona(&storage, "char-garbage", "垃圾展开角色").await;
+    let session = create_session(&storage, Some(&persona_uid)).await;
+    seed_single_cluster(&storage, session.id, &persona_uid).await;
+
+    let candidates = candidates_json(&[
+        ("候选一", "第一条候选描述", 0.9),
+        ("候选二", "第二条候选描述", 0.8),
+        ("候选三", "第三条候选描述", 0.7),
+        ("候选四", "第四条候选描述", 0.6),
+        ("候选五", "第五条候选描述", 0.5),
+    ]);
+    let llm = two_phase_llm(&[(candidates.as_str(), "这不是 JSON")]);
+    let mut extractor = EventExtractor::new(&llm, &storage, EventExtractorConfig::default());
+
+    let events = extractor
+        .extract_events(&persona_uid)
+        .await
+        .expect("展开失败不应导致整簇丢弃");
+
+    assert_eq!(events.len(), 5, "5 条候选应全部合成事件");
+    assert!(
+        events.iter().all(|e| e.motives.is_none()),
+        "fallback 事件不应含展开字段"
+    );
+    let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec!["候选一", "候选二", "候选三", "候选四", "候选五"]
+    );
+}
+
+/// 候选枚举返回空数组 → 保持降级语义，生成一条混合事件（不新增伪事件类型）。
+#[tokio::test]
+async fn empty_candidates_degrade_to_single_event() {
+    let storage = mem_storage().await;
+    let persona_uid = create_persona(&storage, "char-empty-cand", "空候选角色").await;
+    let session = create_session(&storage, Some(&persona_uid)).await;
+    seed_single_cluster(&storage, session.id, &persona_uid).await;
+
+    let llm = two_phase_llm(&[("{\"candidates\":[]}", "")]);
+    let mut extractor = EventExtractor::new(&llm, &storage, EventExtractorConfig::default());
+
+    let events = extractor
+        .extract_events(&persona_uid)
+        .await
+        .expect("空候选走降级");
+
+    assert_eq!(events.len(), 1, "空候选应产出单条降级事件");
+    assert!(
+        events[0].title.contains("混合事件"),
+        "降级事件标题应标明混合事件，实际 {}",
+        events[0].title
+    );
+    assert_eq!(llm.call_count(), 1, "无候选时不应发起展开调用");
 }

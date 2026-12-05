@@ -3,8 +3,9 @@
  * src/views/memory/MemoryL3Panel.vue — L3 性格画像页签
  *
  * 职责:
- * - 顶部展示画像状态与样本量，并提供重载画像入口
+ * - 顶部展示画像状态与样本量，并提供更新历史与重载画像入口
  * - 按底色层 / 主色调层 / 点缀层分组渲染性格标签卡
+ * - 更新历史在状态条下展开为页内时间线，不弹窗
  *
  * 设计特点:
  * - 至少一层有标签时按固定顺序分组；某层为空时给一行说明，层概念不丢失
@@ -17,23 +18,43 @@ import { computed } from 'vue'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseEmptyState from '../../components/base/BaseEmptyState.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
-import type { PersonalityProfile, ProfileStatus, TraitDetail } from '../../core/api/dto'
+import type {
+  PersonalityProfile,
+  ProfileStatus,
+  TraitDetail,
+  TraitHistoryItem,
+} from '../../core/api/dto'
 import { amount, profileStatusLabel, profileStatusTone } from '../../core/memory/format'
 import MemoryTraitCard from './MemoryTraitCard.vue'
+import MemoryTraitHistory from './MemoryTraitHistory.vue'
 import type { EvidenceState } from './useMemoryView'
 
-const props = defineProps<{
-  profile: PersonalityProfile | null
-  status: ProfileStatus | null
-  detailId: string | null
-  evidence: Record<number, EvidenceState>
-  reloading: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    profile: PersonalityProfile | null
+    status: ProfileStatus | null
+    detailId: string | null
+    evidence: Record<number, EvidenceState>
+    reloading: boolean
+    historyOpen?: boolean
+    historyLoading?: boolean
+    historyError?: string
+    historyItems?: TraitHistoryItem[]
+  }>(),
+  {
+    historyOpen: false,
+    historyLoading: false,
+    historyError: '',
+    historyItems: () => [],
+  },
+)
 
 defineEmits<{
   'toggle-trait': [traitId: number]
   'retry-evidence': [traitId: number]
   reload: []
+  'toggle-history': []
+  'retry-history': []
 }>()
 
 /** 三层配置：顺序、标题与一句说明 */
@@ -79,10 +100,28 @@ const sampleText = computed(() => {
         <span v-if="sampleText" class="status-sample">{{ sampleText }}</span>
       </div>
       <span class="spacer" />
+      <BaseButton
+        variant="ghost"
+        size="sm"
+        aria-controls="memory-trait-history"
+        :aria-expanded="historyOpen ? 'true' : 'false'"
+        @click="$emit('toggle-history')"
+      >
+        更新历史
+      </BaseButton>
       <BaseButton variant="ghost" size="sm" :loading="reloading" @click="$emit('reload')">
         重载画像
       </BaseButton>
     </section>
+
+    <MemoryTraitHistory
+      v-if="historyOpen"
+      id="memory-trait-history"
+      :items="historyItems"
+      :loading="historyLoading"
+      :error="historyError"
+      @retry="$emit('retry-history')"
+    />
 
     <template v-if="hasAny">
       <section v-for="layer in layers" :key="layer.key" class="layer">

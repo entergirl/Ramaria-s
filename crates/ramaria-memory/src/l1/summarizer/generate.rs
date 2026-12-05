@@ -2,6 +2,7 @@
 //!
 //! 设计特点:
 //! - generate_chunk_l1: 单块生成（对话格式化 / LLM 调用 / JSON 解析 / 字段校验）。
+//! - 解析失败修复: JSON 解析失败时按修复提示词重发一次；LLM 调用失败不重试。
 //! - write_back_keywords: 关键词写回 keyword_pool 词池与别名（失败非致命）。
 //! - parse_summary_json: 三步递进 JSON 解析（直接 → 剥离 think 标签 → 正则提取）。
 //! - validate_and_build: 字段校验（五档钳制 / 六选一 / evidence_notes 后处理）。
@@ -86,13 +87,13 @@ impl<'a> L1Summarizer<'a> {
         // 3. 构建 prompt（含上文注入时使用上下文感知模板）
         let prompt = build_l1_prompt(&conversation, keyword_candidates.as_deref(), prior_context);
 
-        // 4. 调用 LLM
+        // 4. 调用 LLM（prompt 保留到解析失败时构建修复重试请求）
         let request_id = Uuid::new_v4();
         let llm_request = ChatRequest {
             system_prompt: String::new(),
             memory_context: None,
             history: vec![],
-            user_message: prompt,
+            user_message: prompt.clone(),
             temperature: self.config.temperature,
             max_tokens: self.config.max_tokens,
             request_id,
@@ -109,8 +110,20 @@ impl<'a> L1Summarizer<'a> {
 
         debug!(%session_id, %request_id, "LLM 返回 {} 字符", raw_response.len());
 
-        // 5. 解析 JSON
-        let parsed = self.parse_summary_json(&raw_response)?;
+        // 5. 解析 JSON（仅解析失败时追加修复要求重试一次）
+        let parsed = match self.parse_summary_json(&raw_response) {
+            Ok(parsed) => parsed,
+            Err(first_error) => {
+                self.repair_parse_summary(
+                    session_id,
+                    request_id,
+                    &prompt,
+                    raw_response.chars().count(),
+                    first_error,
+                )
+                .await?
+            }
+        };
 
         // 6. 校验并修正字段
         // occurred_at = 块内最早消息时间（splitter 已按 created_at 排序，取 min 对乱序输入仍正确）
@@ -634,6 +647,8 @@ fn extract_json_number(raw: &str, key: &str) -> Option<f64> {
         .unwrap_or(rest.len());
     rest[..end].parse().ok()
 }
+
+mod repair;
 
 #[cfg(test)]
 mod tests;

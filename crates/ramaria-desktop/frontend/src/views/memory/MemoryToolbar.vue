@@ -4,10 +4,11 @@
  *
  * 职责:
  * - 展示当前人格头像、名称与分类，作为人格卡的展开入口
- * - 承载「深度处理导入的消息」入口（仅导入人格可用）
+ * - 承载搜索面板开关与「深度处理导入的消息」入口（仅导入人格可用）
  *
  * 设计特点:
  * - 人格筛选块与规则页共用同一形态，展开态经 aria-expanded 透出
+ * - 搜索键常驻，位于深度处理左侧，开合态经 aria-expanded 与 aria-controls 透出
  * - 工具栏始终全宽，不随人格卡收缩
  */
 import BaseButton from '../../components/base/BaseButton.vue'
@@ -19,11 +20,13 @@ defineProps<{
   open: boolean
   canDeepProcess: boolean
   processing: boolean
+  searchOpen: boolean
 }>()
 
 defineEmits<{
   toggle: []
   'deep-process': []
+  'toggle-search': []
 }>()
 </script>
 
@@ -38,6 +41,20 @@ defineEmits<{
     />
 
     <span class="spacer" />
+
+    <BaseButton
+      variant="ghost"
+      size="sm"
+      aria-controls="memory-search-panel"
+      :aria-expanded="searchOpen ? 'true' : 'false'"
+      @click="$emit('toggle-search')"
+    >
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="10.6" cy="10.6" r="6.2" />
+        <path d="m15.2 15.2 4.4 4.4" />
+      </svg>
+      搜索
+    </BaseButton>
 
     <BaseButton
       v-if="canDeepProcess"

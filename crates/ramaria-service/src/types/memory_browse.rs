@@ -237,3 +237,73 @@ pub struct EvidenceL1SourceView {
     /// L1 对事件的贡献权重
     pub weight: f64,
 }
+
+// =========================================================
+// 事件 → 画像反查（只读）
+// =========================================================
+
+/// 事件关联的单条特质证据视图。
+///
+/// 字段约定:
+/// - `trait_id` / `trait_label`: 特质主键与标签词；
+/// - `layer` / `status`: 特质分层与生命周期（仅生效特质返回）；
+/// - `confidence`: 特质聚合置信度；
+/// - `direction`: 证据方向（`support` / `contradict` / `neutral`）；
+/// - `score` / `decay`: 证据原始分与时间衰减；
+/// - `weight`: 排序权重（`score * decay`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraitReverseView {
+    pub trait_id: i64,
+    pub trait_label: String,
+    pub layer: String,
+    pub status: String,
+    pub confidence: f64,
+    pub direction: String,
+    pub score: f64,
+    pub decay: f64,
+    pub weight: f64,
+}
+
+// =========================================================
+// 画像更新历史（只读）
+// =========================================================
+
+/// 画像变更历史请求。
+///
+/// 字段约定:
+/// - `persona`: 目标人格 uid（必填；空白报校验错误）；
+/// - `trait_id`: 可选按特质过滤；
+/// - `limit`: 返回条数上限（缺省 200，钳制 1..=500）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraitHistoryRequest {
+    pub persona: String,
+    pub trait_id: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+/// 单条画像变更历史视图。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraitHistoryItem {
+    pub id: i64,
+    pub trait_id: i64,
+    pub action: String,
+    pub layer: String,
+    pub category: Option<String>,
+    pub trait_label: String,
+    pub status: String,
+    pub confidence: f64,
+    pub evidence_delta: f64,
+    pub created_at: i64,
+}
+
+/// 画像变更历史响应。
+///
+/// 字段约定:
+/// - `total`: 过滤后、截断前的条数；
+/// - `has_more`: 是否还有更早的历史未返回。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraitHistoryPage {
+    pub items: Vec<TraitHistoryItem>,
+    pub total: usize,
+    pub has_more: bool,
+}

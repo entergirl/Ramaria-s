@@ -55,5 +55,6 @@ mod fanout;
 mod integration;
 mod progressive;
 mod projection;
+mod repair;
 mod utt;
 mod validate;

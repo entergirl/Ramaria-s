@@ -336,12 +336,109 @@ pub async fn list_evidence_by_trait(
         .collect())
 }
 
+/// 按事件读取关联证据及其特质（事件 → 画像反查）。
+///
+/// 口径:
+/// - `trait_evidence JOIN personality_traits`，按证据分数降序、证据 id 降序；
+/// - 证据引用的特质缺失时该行不返回（INNER JOIN）；
+/// - 无证据返回空列表（非错误）。
+pub async fn list_evidence_by_event(
+    pool: &SqlitePool,
+    event_id: i64,
+) -> RamariaResult<Vec<(TraitEvidence, PersonalityTrait)>> {
+    #[derive(sqlx::FromRow)]
+    struct EvidenceWithTraitRow {
+        id: i64,
+        trait_id: i64,
+        event_id: i64,
+        direction: String,
+        score: f64,
+        decay: f64,
+        created_at: i64,
+        occurred_at: Option<i64>,
+        persona_uid: String,
+        layer: String,
+        trait_label: String,
+        meaning: String,
+        not_meaning: Option<String>,
+        trigger: Option<String>,
+        suppress: Option<String>,
+        related: Option<String>,
+        seq: i64,
+        source: String,
+        ref_event_id: Option<i64>,
+        ref_l1_id: Option<String>,
+        confidence: f64,
+        evidence: f64,
+        consistency: f64,
+        status: String,
+        trait_created_at: i64,
+        updated_at: i64,
+    }
+
+    let rows = sqlx::query_as::<_, EvidenceWithTraitRow>(
+        "SELECT ev.id, ev.trait_id, ev.event_id, ev.direction, ev.score, ev.decay,
+         ev.created_at,
+         (SELECT e.start FROM memory_events e WHERE e.id = ev.event_id) AS occurred_at,
+         t.persona_uid, t.layer, t.trait AS trait_label, t.meaning, t.not_meaning,
+         t.trigger, t.suppress, t.related, t.seq, t.source, t.ref_event_id, t.ref_l1_id,
+         t.confidence, t.evidence, t.consistency, t.status,
+         t.created_at AS trait_created_at, t.updated_at
+         FROM trait_evidence ev
+         JOIN personality_traits t ON t.id = ev.trait_id
+         WHERE ev.event_id = ?
+         ORDER BY ev.score DESC, ev.id DESC",
+    )
+    .bind(event_id)
+    .fetch_all(pool)
+    .await
+    .storage_err("查询事件关联证据失败")?;
+
+    rows.into_iter()
+        .map(|r| {
+            let ref_l1_id = parse_uuid_optional(&r.ref_l1_id, "personality_traits", "ref_l1_id")?;
+            Ok((
+                TraitEvidence {
+                    id: r.id,
+                    trait_id: r.trait_id,
+                    event_id: r.event_id,
+                    direction: parse_evidence_dir(&r.direction),
+                    score: r.score,
+                    decay: r.decay,
+                    created_at: r.created_at,
+                    occurred_at: r.occurred_at,
+                },
+                PersonalityTrait {
+                    id: r.trait_id,
+                    persona_uid: r.persona_uid,
+                    layer: parse_layer(&r.layer),
+                    trait_label: r.trait_label,
+                    meaning: r.meaning,
+                    not_meaning: r.not_meaning,
+                    trigger: r.trigger,
+                    suppress: r.suppress,
+                    related: r.related,
+                    seq: r.seq as i32,
+                    source: parse_trait_source(&r.source),
+                    ref_event_id: r.ref_event_id,
+                    ref_l1_id,
+                    confidence: r.confidence,
+                    evidence: r.evidence,
+                    consistency: r.consistency,
+                    status: parse_trait_status(&r.status),
+                    created_at: r.trait_created_at,
+                    updated_at: r.updated_at,
+                },
+            ))
+        })
+        .collect::<RamariaResult<Vec<_>>>()
+}
+
 // =========================================================
 // 画像变更历史（personality_trait_history，只追加）
 // =========================================================
 
 /// 追加一条画像变更历史。
-///
 /// 参数:
 /// - `h`: 历史条目；`id` 由数据库回填，调用方传入 0。
 ///
@@ -415,3 +512,10 @@ pub async fn list_history_by_persona(
         })
         .collect())
 }
+
+// =========================================================
+// 单元测试
+// =========================================================
+
+#[cfg(test)]
+mod tests;

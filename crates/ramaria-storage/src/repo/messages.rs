@@ -21,11 +21,13 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 mod between;
+mod cursor;
 mod last_visible;
 mod time_queries;
 
-// 区间与时序查询经本模块转出：`crate::repo::messages::X` 为既有调用路径
+// 区间、游标与时序查询经本模块转出：`crate::repo::messages::X` 为既有调用路径
 pub use between::list_between;
+pub use cursor::list_before;
 pub use last_visible::list_last_visible_messages;
 pub use time_queries::{
     get_last_message_time, has_local_user_message_by_persona, last_message_time_by_session,
@@ -332,7 +334,8 @@ pub async fn list_by_session(pool: &SqlitePool, session_id: Uuid) -> RamariaResu
 
 /// 按创建时间降序分页加载消息。
 ///
-/// 返回按 `created_at DESC` 排序（最新在前），便于调用方从最新消息开始按 token 预算加载。
+/// 返回按 `created_at DESC, id DESC` 排序（最新在前；同毫秒按 id 文本降序），
+/// 便于调用方从最新消息开始按 token 预算加载，并与游标分页的次序键保持一致。
 ///
 /// 参数:
 /// - `pool`: 数据库连接池。
@@ -341,7 +344,7 @@ pub async fn list_by_session(pool: &SqlitePool, session_id: Uuid) -> RamariaResu
 /// - `offset`: 分页偏移量（第一页为 0）。
 ///
 /// 返回:
-/// - 按 `created_at DESC` 排序的消息列表。
+/// - 按 `created_at DESC, id DESC` 排序的消息列表。
 pub async fn list_by_session_paginated(
     pool: &SqlitePool,
     session_id: Uuid,
@@ -350,7 +353,7 @@ pub async fn list_by_session_paginated(
 ) -> RamariaResult<Vec<Message>> {
     let rows = sqlx::query_as::<_, MessageRow>(
         "SELECT id, session_id, role, content, created_at, source, import_fingerprint, persona_uid, is_proactive, sender_ref, sender_name, platform_message_id, recalled_at
-         FROM messages WHERE session_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+         FROM messages WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
     )
     .bind(session_id.to_string())
     .bind(limit)

@@ -5,9 +5,11 @@
  * 职责:
  * - 展示置信度、共享度、摘要、效价、表现与关键词
  * - 卡内展开事件时间、态度、显著性等可得字段
+ * - 详情底部列出该事件支持的特质，点击跳到 L3 证据链
  *
  * 设计特点:
  * - 事件级证据链不在本卡伪造：可溯源信息按性格维度在 L3 页签展开
+ * - 反查结果只读；空结果显示「未记录」，失败给重试入口
  * - 时间以事件开始时间为准，悬停补入库时间
  * - 收起态只保留判断事件所需的头部与两行正文
  */
@@ -15,7 +17,7 @@ import { computed } from 'vue'
 
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
-import type { MemoryEvent } from '../../core/api/dto'
+import type { MemoryEvent, TraitReverse } from '../../core/api/dto'
 import { formatDateTime, smartTime } from '../../core/chat/time'
 import {
   confidenceTone,
@@ -28,16 +30,45 @@ import {
   signedDecimal,
   valenceTone,
 } from '../../core/memory/format'
+import { stateCopy } from '../../core/stateCopy'
+import type { TraitReverseState } from './useMemoryView'
 
 const props = defineProps<{
   item: MemoryEvent
   open: boolean
   personaName: string
+  reverse?: TraitReverseState
 }>()
 
 defineEmits<{
   toggle: []
+  'jump-trait': [traitId: number]
+  'retry-reverse': []
 }>()
+
+const reverseEmpty = stateCopy('memory.reverse.empty')
+
+const LAYER_LABELS: Record<string, string> = {
+  base: '底色层',
+  primary: '主色调层',
+  accent: '点缀层',
+}
+
+const DIRECTION_LABELS: Record<TraitReverse['direction'], string> = {
+  support: '支持',
+  contradict: '矛盾',
+  neutral: '中性',
+}
+
+const DIRECTION_TONES: Record<TraitReverse['direction'], 'ok' | 'danger' | 'neutral'> = {
+  support: 'ok',
+  contradict: 'danger',
+  neutral: 'neutral',
+}
+
+function layerLabel(layer: string): string {
+  return LAYER_LABELS[layer] ?? layer
+}
 
 const startedAt = computed(() => props.item.start || props.item.created_at)
 const keywords = computed(() => limitedKeywords(props.item.keywords))
@@ -121,6 +152,36 @@ const endText = computed(() => {
         <span class="spacer" />
         <span class="detail-note">证据链在 L3 页签按性格维度展开。</span>
       </div>
+
+      <section class="reverse-block">
+        <div class="detail-title">支持的特质</div>
+        <p v-if="reverse?.loading" class="hint">读取特质…</p>
+        <div v-else-if="reverse?.error" class="error-strip" role="alert">
+          <span class="error-text">{{ reverse.error }}</span>
+          <BaseButton variant="ghost" size="sm" @click="$emit('retry-reverse')">重试</BaseButton>
+        </div>
+        <div v-else-if="reverse && reverse.items.length === 0" class="hint">
+          {{ reverseEmpty.title }}。{{ reverseEmpty.description }}
+        </div>
+        <div v-else-if="reverse" class="reverse-list">
+          <button
+            v-for="trait in reverse.items"
+            :key="trait.trait_id"
+            type="button"
+            class="trait-link"
+            @click="$emit('jump-trait', trait.trait_id)"
+          >
+            <span class="trait-name">{{ trait.trait_label }}</span>
+            <span class="trait-layer">{{ layerLabel(trait.layer) }}</span>
+            <BaseTag :tone="DIRECTION_TONES[trait.direction]">
+              {{ DIRECTION_LABELS[trait.direction] }}
+            </BaseTag>
+            <span class="spacer" />
+            <span class="trait-weight">权重 {{ decimal(trait.weight) }}</span>
+            <span class="trait-confidence">置信度 {{ percent(trait.confidence) }}</span>
+          </button>
+        </div>
+      </section>
     </div>
   </article>
 </template>
@@ -299,6 +360,90 @@ const endText = computed(() => {
   color: var(--text-3);
   font-size: var(--fs-caption);
   line-height: 1.6;
+}
+
+.reverse-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-10) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-inner);
+  background: var(--bg-subtle);
+}
+
+.reverse-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* 整行可点：跳到 L3 并展开该特质证据链 */
+.trait-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  width: 100%;
+  padding: var(--space-6) var(--space-8);
+  border: 1px solid transparent;
+  border-radius: var(--radius-tag);
+  background: var(--bg-card);
+  color: inherit;
+  font-family: inherit;
+  font-size: var(--fs-small);
+  line-height: var(--lh-small);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.trait-link:hover {
+  border-color: var(--brand-line);
+  background: var(--brand-surface);
+}
+
+.trait-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.trait-name {
+  color: var(--text-1);
+  font-weight: var(--fw-semibold);
+}
+
+.trait-layer,
+.trait-weight,
+.trait-confidence {
+  color: var(--text-3);
+  font-size: var(--fs-caption);
+}
+
+.hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.error-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--danger-line);
+  border-radius: var(--radius-inner);
+  background: var(--danger-surface);
+  color: var(--danger);
+  font-size: var(--fs-small);
+}
+
+.error-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .spacer {

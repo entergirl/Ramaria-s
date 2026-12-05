@@ -65,6 +65,7 @@ pub mod messages;
 pub mod personas;
 pub mod privacy_consent;
 pub mod schema_meta;
+pub mod search;
 pub mod session_members;
 pub mod sessions;
 pub mod settings;

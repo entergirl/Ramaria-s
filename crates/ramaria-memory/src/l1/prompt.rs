@@ -4,6 +4,7 @@
 //! - 基础模板 + 关键词候选注入两个变体
 //! - 双版本：仅情绪 + 情绪含关键词，根据 keyword_pool 状态自动选择
 //! - 字段约束（六选一时间段、五档效价/显著性）嵌入 Prompt 以提升 LLM 输出合规率
+//! - 解析失败修复：在原 prompt 末尾追加紧凑 schema 修复要求，供单次重试使用
 //! - 与 Python v0.x 的 `L1_SUMMARY_PROMPT` 语义对齐
 //! - 所有模板为 `&'static str`，零运行时分配
 
@@ -324,6 +325,33 @@ pub const L1_SUMMARY_PROMPT_WITH_KEYWORDS: &str = r#"# Context（背景）
 {conversation}"#;
 
 // =========================================================
+// L1 摘要修复提示词（解析失败后追加）
+// =========================================================
+
+/// L1 摘要修复提示词 —— 解析失败后追加在原 prompt 末尾的修复要求。
+///
+/// 用途: 上一次回复未通过解析（常见于输出被截断或夹带解释文字）时重发一次。
+///
+/// 设计:
+/// - 不回显上一次回复原文，只说明未通过解析（隐私与 token 双重考虑）；
+/// - 必填字段给出紧凑 schema，可选字段无法确定时省略，缩短输出降低再次失败概率。
+pub const L1_SUMMARY_REPAIR_PROMPT: &str = r#"# 修复要求（上一次回复未通过解析）
+上一次回复未通过解析，可能被截断。请重新回答上面的任务：不要解释、不要 markdown、不要代码块，只输出一个裸 JSON 对象。
+
+必填字段（缺一不可）：
+- summary — 第三人称一句话结论，不超过 50 字
+- keywords — 3–5 个中文名词，逗号分隔
+- time_period — 清晨 / 上午 / 下午 / 傍晚 / 夜间 / 深夜
+- atmosphere — 四字以内的氛围描述
+- valence — -1.0 / -0.5 / 0.0 / 0.5 / 1.0
+- salience — 0.0 / 0.25 / 0.5 / 0.75 / 1.0
+
+可选字段无法确定时直接省略：evidence_notes、continuation、entities、situation_strength。
+
+输出格式（整个回复只有这一个对象）：
+{"summary":"...","keywords":"...","time_period":"...","atmosphere":"...","valence":0.0,"salience":0.5}"#;
+
+// =========================================================
 // Prompt 构建函数
 // =========================================================
 
@@ -372,6 +400,21 @@ pub fn build_l1_prompt(
             .replace("{keyword_candidates}", kw.trim()),
         _ => L1_SUMMARY_PROMPT_BASE.replace("{conversation}", conversation_text),
     }
+}
+
+/// 构建解析失败后的修复重试 Prompt。
+///
+/// 参数:
+/// - `original_prompt`: 首次请求的完整 prompt（含对话内容）。
+///
+/// 返回:
+/// - 原 prompt 末尾追加修复要求后的新 prompt；不含上一次回复的任何内容。
+pub fn build_l1_repair_prompt(original_prompt: &str) -> String {
+    format!(
+        "{}\n\n{}",
+        original_prompt.trim_end(),
+        L1_SUMMARY_REPAIR_PROMPT
+    )
 }
 
 // =========================================================

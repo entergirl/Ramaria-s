@@ -1185,3 +1185,5 @@ async fn has_assistant_message_after_checks_role_and_time() {
         .unwrap();
     assert!(!early, "assistant 消息早于时间下界不应命中");
 }
+
+mod cursor;

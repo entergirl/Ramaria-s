@@ -171,6 +171,77 @@ pub(crate) async fn session_messages(
     })
 }
 
+/// 会话消息游标分页（加载更早的一页）。
+///
+/// 语义:
+/// - 返回严格早于 `(before_ms, before_id)` 的一页，按时间正序返回；
+/// - `before_id` 为空时只按 `created_at < before_ms` 过滤；
+/// - `total` 为会话消息总数，`has_more` 表示本页之前是否还有更早消息。
+///
+/// 参数:
+/// - `engine`: 服务层引擎。
+/// - `session_id`: 目标会话。
+/// - `before_ms`: 游标时间（Unix 毫秒；须为正）。
+/// - `before_id`: 游标消息 id（同毫秒内的次序键）。
+/// - `limit`: 本页条数（钳制到 1..=[`MAX_MESSAGE_PAGE`]）。
+///
+/// 返回:
+/// - 目标会话的消息页；会话不存在或游标时间非法时返回 `Validation` 错误。
+pub(crate) async fn session_messages_before(
+    engine: &Engine,
+    session_id: Uuid,
+    before_ms: i64,
+    before_id: Option<String>,
+    limit: i64,
+) -> RamariaResult<SessionMessagesView> {
+    if before_ms <= 0 {
+        return Err(RamariaError::validation("分页游标时间必须为正"));
+    }
+
+    let storage = engine.storage_ref();
+    if storage.get_session(session_id).await?.is_none() {
+        return Err(RamariaError::validation(format!(
+            "会话不存在: {session_id}"
+        )));
+    }
+
+    let limit = limit.clamp(1, MAX_MESSAGE_PAGE);
+    let before_id = before_id.filter(|id| !id.is_empty());
+    let mut messages = storage
+        .list_messages_before(session_id, before_ms, before_id.as_deref(), limit)
+        .await?;
+
+    // 本页取满时再探测一条更早消息，避免用总数推断造成的 off-by-one。
+    let has_more = match messages.last() {
+        Some(oldest) if messages.len() as i64 == limit => {
+            let oldest_id = oldest.id.to_string();
+            let probe = storage
+                .list_messages_before(session_id, oldest.created_at, Some(&oldest_id), 1)
+                .await?;
+            !probe.is_empty()
+        }
+        _ => false,
+    };
+
+    messages.reverse();
+    let total = storage.count_messages(session_id).await?;
+    let views = message_views(storage.as_ref(), &messages).await;
+
+    tracing::debug!(
+        %session_id,
+        returned = views.len(),
+        total,
+        has_more,
+        "会话消息游标分页完成"
+    );
+    Ok(SessionMessagesView {
+        session_id,
+        total,
+        has_more,
+        messages: views,
+    })
+}
+
 /// 会话详情读取（会话元数据 + 消息页）。
 ///
 /// 流程:

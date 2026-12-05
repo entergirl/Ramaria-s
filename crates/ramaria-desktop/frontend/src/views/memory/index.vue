@@ -22,6 +22,7 @@ import BaseEmptyState from '../../components/base/BaseEmptyState.vue'
 import BaseProgress from '../../components/base/BaseProgress.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseChipNav from '../../components/base/BaseChipNav.vue'
+import BaseTag from '../../components/base/BaseTag.vue'
 import BaseWorkbench from '../../components/base/BaseWorkbench.vue'
 import FadeScroll from '../../components/shell/FadeScroll.vue'
 import PersonaPicker from '../../components/shell/PersonaPicker.vue'
@@ -32,6 +33,8 @@ import MemoryKnowledgeCard from './MemoryKnowledgeCard.vue'
 import MemoryL1Card from './MemoryL1Card.vue'
 import MemoryL2Card from './MemoryL2Card.vue'
 import MemoryL3Panel from './MemoryL3Panel.vue'
+import MemorySearchPanel from './MemorySearchPanel.vue'
+import MemorySearchResults from './MemorySearchResults.vue'
 import MemoryToolbar from './MemoryToolbar.vue'
 import { useMemoryView } from './useMemoryView'
 
@@ -42,6 +45,24 @@ const {
   detailId,
   excerpts,
   evidence,
+  reverses,
+  historyOpen,
+  historyLoading,
+  historyError,
+  historyItems,
+  searchOpen,
+  searchQuery,
+  searchMode,
+  searchAllPersonas,
+  searchItems,
+  searchTotal,
+  searchHasMore,
+  searchDegraded,
+  searchEffectiveMode,
+  searchLoading,
+  searchLoadingMore,
+  searchError,
+  searchHasQuery,
   processing,
   reloadingProfile,
   tabOptions,
@@ -58,8 +79,20 @@ const {
   switchTab,
   toggleDetail,
   toggleTrait,
+  toggleEvent,
   loadExcerpt,
   loadEvidence,
+  retryReverse,
+  jumpToTrait,
+  toggleHistory,
+  retryHistory,
+  toggleSearch,
+  closeSearch,
+  setSearchMode,
+  setSearchAllPersonas,
+  retrySearch,
+  loadMoreSearch,
+  clearSearchQuery,
   openChat,
   openSettings,
   deepProcess,
@@ -69,12 +102,24 @@ const {
 
 const emptyCopy = stateCopy('memory.empty.no-data')
 const errorCopy = stateCopy('memory.error.load')
+const semanticCopy = stateCopy('memory.search.semantic_unavailable')
 
 const persona = computed(() => store.personas.find((item) => item.uid === store.personaUid) ?? null)
 
 /** 知识分组（固定字段顺序，避免后端哈希顺序抖动） */
 const factGroups = computed(() =>
   store.data?.facts ? orderFactGroups(store.data.facts.grouped) : [],
+)
+
+/** 搜索头：有查询且不在首屏加载时给出总数 */
+const searchHeadText = computed(() =>
+  searchHasQuery.value && !searchLoading.value
+    ? `搜索结果 · 共 ${searchTotal.value} 条`
+    : '搜索记忆',
+)
+
+const searchModeNote = computed(() =>
+  searchEffectiveMode.value === 'semantic' ? '语义检索' : '关键词检索',
 )
 
 /** L1 参与者显示名：后端存人格 UID，界面按人格列表映射 */
@@ -163,8 +208,10 @@ onBeforeUnmount(() => {
         :open="personaOpen"
         :can-deep-process="canDeepProcess"
         :processing="processing"
+        :search-open="searchOpen"
         @toggle="togglePersonas"
         @deep-process="deepProcess"
+        @toggle-search="toggleSearch"
       />
 
       <div class="memory-split" :class="{ 'is-open': personaOpen }">
@@ -177,6 +224,18 @@ onBeforeUnmount(() => {
         />
 
         <div class="memory-content">
+          <MemorySearchPanel
+            v-if="searchOpen"
+            id="memory-search-panel"
+            :query="searchQuery"
+            :mode="searchMode"
+            :all-personas="searchAllPersonas"
+            @update:query="searchQuery = $event"
+            @update:mode="setSearchMode"
+            @update:all-personas="setSearchAllPersonas"
+            @close="closeSearch"
+          />
+
           <div v-if="hasBanner" class="memory-banners">
             <BaseProgress v-if="store.refreshing" label="刷新记忆…" />
 
@@ -200,6 +259,40 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <template v-if="searchOpen">
+            <div class="tabs search-head" role="status" aria-live="polite">
+              <span class="search-head-title">{{ searchHeadText }}</span>
+              <span class="search-head-note">{{ searchModeNote }}</span>
+              <BaseTag v-if="searchAllPersonas" tone="neutral">全部人格</BaseTag>
+            </div>
+
+            <div v-if="searchDegraded" class="index-strip" data-kind="pending" role="status">
+              <span class="index-strip-title">{{ semanticCopy.title }}</span>
+              <span class="index-strip-text">{{ semanticCopy.description }}</span>
+              <BaseButton variant="ghost" size="sm" @click="openSettings">
+                {{ semanticCopy.action }}
+              </BaseButton>
+            </div>
+
+            <FadeScroll class="memory-scroll">
+              <MemorySearchResults
+                :items="searchItems"
+                :total="searchTotal"
+                :has-more="searchHasMore"
+                :has-query="searchHasQuery"
+                :loading="searchLoading"
+                :loading-more="searchLoadingMore"
+                :error="searchError"
+                :effective-mode="searchEffectiveMode"
+                :personas="store.personas"
+                @retry="retrySearch"
+                @load-more="loadMoreSearch"
+                @clear-query="clearSearchQuery"
+              />
+            </FadeScroll>
+          </template>
+
+          <template v-else>
           <div class="tabs">
             <BaseChipNav
               :model-value="store.tab"
@@ -265,7 +358,10 @@ onBeforeUnmount(() => {
                 :item="item"
                 :open="detailId === `l2:${item.id}`"
                 :persona-name="personaNameOf(item.persona_uid)"
-                @toggle="toggleDetail(`l2:${item.id}`)"
+                :reverse="reverses[item.id]"
+                @toggle="toggleEvent(item.id)"
+                @jump-trait="jumpToTrait"
+                @retry-reverse="retryReverse(item.id)"
               />
             </div>
 
@@ -276,9 +372,15 @@ onBeforeUnmount(() => {
               :detail-id="detailId"
               :evidence="evidence"
               :reloading="reloadingProfile"
+              :history-open="historyOpen"
+              :history-loading="historyLoading"
+              :history-error="historyError"
+              :history-items="historyItems"
               @toggle-trait="toggleTrait"
               @retry-evidence="loadEvidence"
               @reload="reloadProfile"
+              @toggle-history="toggleHistory"
+              @retry-history="retryHistory"
             />
 
             <div v-else class="panel">
@@ -298,6 +400,7 @@ onBeforeUnmount(() => {
               </section>
             </div>
           </FadeScroll>
+          </template>
         </div>
       </div>
     </div>
@@ -369,6 +472,25 @@ onBeforeUnmount(() => {
   display: flex;
   flex: none;
   justify-content: center;
+}
+
+/* 搜索头与页签同槽位：左对齐放标题与模式说明，范围开关结果用标签补充 */
+.search-head {
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: var(--space-8);
+}
+
+.search-head-title {
+  color: var(--text-1);
+  font-size: var(--fs-h3);
+  font-weight: var(--fw-semibold);
+}
+
+.search-head-note {
+  color: var(--text-3);
+  font-size: var(--fs-caption);
 }
 
 .memory-split.is-open .tabs {
