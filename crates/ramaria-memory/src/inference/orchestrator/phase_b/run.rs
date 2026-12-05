@@ -3,6 +3,7 @@
 //! 设计特点:
 //! - 加载旧 traits → 因果链/动机文本注入 → 三步推断 → 后处理 diff → 持久化。
 //! - 首轮推断（无旧 traits）跳过 post_process diff 计算。
+//! - 候选态条目参与 diff 匹配，更新时保留候选态，转正与降级由置信度下限收敛决定。
 //! - LLM 推断失败时降级至 mock_infer，不阻塞主流程。
 //! - 单条 trait 落库失败仅告警跳过，不影响其余 trait。
 //! - Manual 来源 trait 落库防御：不被更新（不改写 source）也不被废弃（与 diff 层豁免双重保证）。
@@ -24,10 +25,11 @@ use crate::inference::{
     inferrer::{
         InferrerConfig, PostProcessResult, format_motive_stats, mock_infer, post_process_inference,
     },
-    stats::StatsSummary,
+    stats::{StatsSummary, match_category},
 };
 
 use super::super::types::{PhaseBResult, PhaseBSource};
+use super::admit::admit_traits;
 use super::three_step::run_three_step_inference;
 
 // =========================================================
@@ -67,13 +69,18 @@ pub async fn run_phase_b_inference(
     let persona_owned = persona_uid.to_string();
 
     // ---- 1. 加载已有 traits ----
-    let old_traits = storage
-        .list_traits_by_persona(&persona_owned)
+    // 候选条目参与 diff：同标签的新推断改写既有候选行，不新增重复行；
+    // 废弃 / 历史条目不参与（不复活、不二次废弃）。
+    let old_traits: Vec<PersonalityTrait> = storage
+        .list_traits_by_persona_all_statuses(&persona_owned)
         .await
         .map_err(|e| {
             error!(persona_uid = %persona_owned, error = %e, "Phase B: 加载已有 traits 失败");
             e
-        })?;
+        })?
+        .into_iter()
+        .filter(|t| matches!(t.status, TraitStatus::Active | TraitStatus::Candidate))
+        .collect();
 
     let is_first_round = old_traits.is_empty();
     if is_first_round {
@@ -164,7 +171,7 @@ pub async fn run_phase_b_inference(
     )
     .await;
 
-    let (result, source) = match inference_result {
+    let (mut result, source) = match inference_result {
         Ok(r) => {
             info!(persona_uid = %persona_owned, trait_count = r.traits.len(), "Phase B: LLM 三步推断完成");
             (r, PhaseBSource::LlmInference)
@@ -178,6 +185,25 @@ pub async fn run_phase_b_inference(
         }
     };
 
+    // ---- 2.5. 分层准入校验（首轮与增量共用） ----
+    let (admitted_traits, layer_admission) = admit_traits(result.traits, &stats.layer_admission);
+    result.traits = admitted_traits;
+    let dropped_labels: Vec<&str> = layer_admission
+        .dropped
+        .iter()
+        .map(|(label, _)| label.as_str())
+        .collect();
+    info!(
+        persona_uid = %persona_owned,
+        base = layer_admission.per_layer.base.admitted,
+        primary = layer_admission.per_layer.primary.admitted,
+        accent = layer_admission.per_layer.accent.admitted,
+        dropped = layer_admission.dropped.len(),
+        promoted = layer_admission.promoted.len(),
+        dropped_labels = ?dropped_labels,
+        "Phase B: 分层准入完成"
+    );
+
     // ---- 3. 后处理：与旧 traits 对比 ----
     let post_result = if is_first_round {
         // 首轮推断：所有 trait 直接新增，不做 diff
@@ -189,7 +215,7 @@ pub async fn run_phase_b_inference(
             diffs: vec![],
         }
     } else {
-        post_process_inference(&result, &old_traits, &persona_owned)
+        post_process_inference(&result, &old_traits, &persona_owned, &stats.categories)
     };
 
     // ---- 4. 持久化 ----
@@ -221,6 +247,7 @@ pub async fn run_phase_b_inference(
     for mut t in post_result.to_add {
         t.persona_uid = persona_owned.clone();
         t.source = TraitSource::Inferred;
+        // 新条目先按生效落库；置信度下限收敛会在 Phase C 后统一调整状态。
         t.status = TraitStatus::Active;
         // 首轮推断置信度初始值
         if t.confidence == 0.0 {
@@ -286,9 +313,15 @@ pub async fn run_phase_b_inference(
         updated_trait.id = old_id;
         updated_trait.persona_uid = persona_owned.clone();
         updated_trait.source = TraitSource::Inferred;
-        updated_trait.status = TraitStatus::Active;
 
         let old = old_by_id.get(&old_id).copied();
+        // 保留旧条目的候选态：更新不得把低置信度条目悄悄转正；
+        // 生效条目更新后仍为生效，最终状态由置信度下限收敛决定。
+        updated_trait.status = match old {
+            Some(row) if row.status == TraitStatus::Candidate => TraitStatus::Candidate,
+            _ => TraitStatus::Active,
+        };
+
         match storage.save_trait(&updated_trait).await {
             Ok(saved_id) => {
                 traits_updated += 1;
@@ -401,6 +434,7 @@ pub async fn run_phase_b_inference(
         source,
         trait_ids: active_trait_ids,
         traits: result.traits,
+        layer_admission,
     })
 }
 
@@ -413,11 +447,7 @@ pub async fn run_phase_b_inference(
 /// 返回:
 /// - 命中的分类名；无命中返回 `None`（历史行 category 留空）。
 fn history_category(stats: &StatsSummary, label: &str) -> Option<String> {
-    stats
-        .categories
-        .iter()
-        .find(|category| !category.category.is_empty() && label.starts_with(&category.category))
-        .map(|category| category.category.clone())
+    match_category(&stats.categories, label).map(str::to_string)
 }
 
 /// 追加一条画像历史；失败只告警，不阻塞画像落库。

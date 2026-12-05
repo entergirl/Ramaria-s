@@ -295,6 +295,9 @@ pub(crate) async fn dispatch(engine: &Arc<Engine>, cli: Cli) -> anyhow::Result<(
                     out,
                     with_examples,
                 },
+                PersonaCmd::Infer { uid, all_events } => {
+                    commands::persona::PersonaCmd::Infer { uid, all_events }
+                }
             };
             commands::persona::run(engine, cmd, cli.json).await?;
         }

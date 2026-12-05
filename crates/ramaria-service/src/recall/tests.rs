@@ -20,7 +20,10 @@ use crate::test_support::{
 use crate::types::{ChatRole, ChatTurn, RecallLayer, RecallMode, RecallRequest};
 use ramaria_core::config::RamariaConfig;
 use ramaria_core::traits::{EmbeddingProvider, StoreCrud};
-use ramaria_core::types::{FactSource, FactTier, IndexStatus, PersonaKind, ProfileField};
+use ramaria_core::types::{
+    FactSource, FactTier, IndexStatus, PersonaKind, PersonalityTrait, ProfileField, TraitLayer,
+    TraitSource, TraitStatus,
+};
 use ramaria_storage::SqliteStorage;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -970,6 +973,80 @@ async fn knowledge_layer_hides_facts_after_clock() {
         "结构化条目应与渲染文本同步收窄: {:?}",
         result.items
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- 画像层（L3） ----
+
+/// 造一条性格标签（返回 id）。
+async fn seed_trait(
+    storage: &SqliteStorage,
+    persona: &str,
+    label: &str,
+    layer: TraitLayer,
+    status: TraitStatus,
+) -> i64 {
+    let mut trait_row = PersonalityTrait::new(
+        persona.to_string(),
+        layer,
+        label.to_string(),
+        format!("{label}的表现"),
+        TraitSource::Manual,
+        1,
+    );
+    trait_row.status = status;
+    storage
+        .save_trait(&trait_row)
+        .await
+        .expect("写入性格标签应成功")
+}
+
+/// 画像层无 active 标签：返回 `None` 且不产出条目。
+#[tokio::test]
+async fn trait_layer_empty_yields_none() {
+    let (engine, storage, dir) = engine_with_db("trait-empty").await;
+    seed_persona(&storage, "char-0001").await;
+
+    let (text, items) = super::layers::trait_layer(&engine, "char-0001").await;
+    assert!(text.is_none(), "无标签时不应注入画像段");
+    assert!(items.is_empty(), "无标签时不应产出条目");
+
+    // 全部为 deprecated 等价于空
+    seed_trait(
+        &storage,
+        "char-0001",
+        "旧标签",
+        TraitLayer::Base,
+        TraitStatus::Deprecated,
+    )
+    .await;
+    let (text, items) = super::layers::trait_layer(&engine, "char-0001").await;
+    assert!(text.is_none(), "非 active 标签不应注入画像段");
+    assert!(items.is_empty(), "非 active 标签不应产出条目");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 画像层有 active 标签：返回画像段与对应条目。
+#[tokio::test]
+async fn trait_layer_active_returns_section() {
+    let (engine, storage, dir) = engine_with_db("trait-active").await;
+    seed_persona(&storage, "char-0001").await;
+    seed_trait(
+        &storage,
+        "char-0001",
+        "温和",
+        TraitLayer::Base,
+        TraitStatus::Active,
+    )
+    .await;
+
+    let (text, items) = super::layers::trait_layer(&engine, "char-0001").await;
+    let text = text.expect("有 active 标签时应注入画像段");
+    assert!(text.contains("性格画像"), "画像段标题应出现: {text}");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].layer, RecallLayer::L3);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

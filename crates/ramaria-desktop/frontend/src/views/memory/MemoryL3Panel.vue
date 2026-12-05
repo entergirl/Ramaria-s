@@ -7,13 +7,15 @@
  * - 按底色层 / 主色调层 / 点缀层分组渲染性格标签卡
  *
  * 设计特点:
- * - 三层固定顺序出现，空层给一行说明而不隐藏，避免层概念丢失
+ * - 至少一层有标签时按固定顺序分组；某层为空时给一行说明，层概念不丢失
+ * - 三层都无标签时只给一条单一空态，不渲染三层骨架与逐层占位
  * - 重载画像按人格下发一次，不在每条标签卡内重复
  * - 详情展开状态与证据链由外层持有，本组件只做分组与透传
  */
 import { computed } from 'vue'
 
 import BaseButton from '../../components/base/BaseButton.vue'
+import BaseEmptyState from '../../components/base/BaseEmptyState.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import type { PersonalityProfile, ProfileStatus, TraitDetail } from '../../core/api/dto'
 import { amount, profileStatusLabel, profileStatusTone } from '../../core/memory/format'
@@ -48,6 +50,15 @@ const layers = computed(() =>
   })),
 )
 
+/** 三层是否至少有一条标签；全空时只渲染单一空态 */
+const hasAny = computed(() => {
+  const profile = props.profile
+  if (!profile) {
+    return false
+  }
+  return profile.base.length + profile.primary.length + profile.accent.length > 0
+})
+
 const statusLabel = computed(() => profileStatusLabel(props.status?.status))
 const statusTone = computed(() => profileStatusTone(props.status?.status))
 const statusText = computed(() => props.status?.status_text ?? '画像状态暂未读取')
@@ -73,26 +84,35 @@ const sampleText = computed(() => {
       </BaseButton>
     </section>
 
-    <section v-for="layer in layers" :key="layer.key" class="layer">
-      <header class="layer-head">
-        <span class="layer-title">{{ layer.label }}</span>
-        <span class="layer-hint">{{ layer.hint }}</span>
-        <span class="spacer" />
-        <span class="layer-count">{{ layer.traits.length }}</span>
-      </header>
+    <template v-if="hasAny">
+      <section v-for="layer in layers" :key="layer.key" class="layer">
+        <header class="layer-head">
+          <span class="layer-title">{{ layer.label }}</span>
+          <span class="layer-hint">{{ layer.hint }}</span>
+          <span class="spacer" />
+          <span class="layer-count">{{ layer.traits.length }}</span>
+        </header>
 
-      <MemoryTraitCard
-        v-for="trait in layer.traits"
-        :key="trait.id"
-        :trait="trait"
-        :open="detailId === `l3:${trait.id}`"
-        :evidence="evidence[trait.id]"
-        @toggle="$emit('toggle-trait', trait.id)"
-        @retry-evidence="$emit('retry-evidence', trait.id)"
-      />
+        <MemoryTraitCard
+          v-for="trait in layer.traits"
+          :key="trait.id"
+          :trait="trait"
+          :open="detailId === `l3:${trait.id}`"
+          :evidence="evidence[trait.id]"
+          @toggle="$emit('toggle-trait', trait.id)"
+          @retry-evidence="$emit('retry-evidence', trait.id)"
+        />
 
-      <p v-if="layer.traits.length === 0" class="layer-empty">该层暂无性格标签。</p>
-    </section>
+        <p v-if="layer.traits.length === 0" class="layer-empty">该层暂无性格标签。</p>
+      </section>
+    </template>
+
+    <BaseEmptyState
+      v-else
+      variant="guide"
+      title="尚未生成性格画像"
+      description="完成对话后会自动归纳"
+    />
   </div>
 </template>
 

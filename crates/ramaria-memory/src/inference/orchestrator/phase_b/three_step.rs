@@ -51,8 +51,12 @@ pub(super) async fn run_three_step_inference(
         parse_json_with_degrade(&step1_raw, "Step1", parse_category_signals)?;
 
     // Step 2: 跨分类一致性比较
-    let step2_prompt =
-        build_step2_prompt(&category_signals, &stats.cross_category, &stats.categories);
+    let step2_prompt = build_step2_prompt(
+        &category_signals,
+        &stats.cross_category,
+        &stats.categories,
+        &stats.layer_admission,
+    );
     let step2_raw = call_llm_and_get_text(llm, &step2_prompt, config, "Step2").await?;
     let consistency: ConsistencyAnalysis =
         parse_json_with_degrade(&step2_raw, "Step2", parse_consistency_analysis)?;

@@ -154,6 +154,7 @@ async fn full_pipeline_respects_calibrated_weights_in_output() {
             presentation_mixed_ratio: 0.3,
             avg_salience: 0.6,
         }],
+        layer_admission: LayerAdmission::default(),
     };
 
     let storage = MockStorage::new();

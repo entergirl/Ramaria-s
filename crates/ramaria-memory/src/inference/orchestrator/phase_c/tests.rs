@@ -266,13 +266,13 @@ async fn phase_c_empty_new_traits_returns_empty_no_drift() {
     assert!(result.drift_summary.is_none());
 }
 
-/// 无活跃 trait（storage 无该 persona 的任何 trait）且 new_traits 非空 →
-/// 活性过滤后为空 → 早退（不 panic、零更新）。
+/// 无可跟踪 trait（storage 无该 persona 的任何 trait）且 new_traits 非空 →
+/// 过滤后为空 → 早退（不 panic、零更新）。
 #[tokio::test]
-async fn phase_c_no_active_traits_returns_empty() {
+async fn phase_c_no_tracked_traits_returns_empty() {
     let storage = mem_storage().await;
     insert_persona(&storage, "persona-noactive").await;
-    // 不写入任何 trait：活性过滤结果为空
+    // 不写入任何 trait：可跟踪过滤结果为空
 
     let trait_fixture = ramaria_core::types::PersonalityTrait {
         id: 0,
@@ -306,7 +306,7 @@ async fn phase_c_no_active_traits_returns_empty() {
         false,
     )
     .await
-    .expect("无活跃 trait 不应报错");
+    .expect("无可跟踪 trait 不应报错");
 
     assert_eq!(result.traits_updated, 0);
     assert_eq!(result.evidence_saved, 0);
@@ -322,7 +322,7 @@ async fn phase_c_no_active_traits_returns_empty() {
 ///
 /// 说明:
 /// - 对应 Phase B 产出的 trait 列表元素；`run_phase_c_update` 的实际数据源
-///   仍是 storage 中已落库的活跃 trait，本 fixture 保证非空且可被加载。
+///   仍是 storage 中已落库的可跟踪 trait，本 fixture 保证非空且可被加载。
 async fn seed_active_trait_fixture(storage: &SqliteStorage, uid: &str) -> PersonalityTrait {
     let trait_fixture = PersonalityTrait {
         id: 0,
@@ -599,4 +599,83 @@ async fn phase_c_mixed_traits_update_inferred_only() {
     assert!(manual_evidence.is_empty(), "Manual 不应有证据行");
     let inferred_evidence = storage.list_evidence_by_trait(inferred.id).await.unwrap();
     assert!(!inferred_evidence.is_empty(), "Inferred 应有证据行");
+}
+
+/// 候选条目参与 Phase C：置信度与证据继续累积，回升到下限之上由收敛转正。
+#[tokio::test]
+async fn phase_c_candidate_accumulates_evidence_and_recovers() {
+    use crate::inference::apply_confidence_floor;
+
+    let storage = mem_storage().await;
+    insert_persona(&storage, "persona-candidate").await;
+
+    let mut candidate = PersonalityTrait {
+        id: 0,
+        persona_uid: "persona-candidate".into(),
+        layer: ramaria_core::types::TraitLayer::Base,
+        trait_label: "尽责".into(),
+        meaning: "对任务有强烈的完成意愿".into(),
+        not_meaning: None,
+        trigger: None,
+        suppress: None,
+        related: None,
+        seq: 0,
+        source: ramaria_core::types::TraitSource::Inferred,
+        ref_event_id: None,
+        ref_l1_id: None,
+        confidence: 0.01,
+        evidence: 1.0,
+        consistency: 0.5,
+        status: TraitStatus::Candidate,
+        created_at: TEST_NOW_MS,
+        updated_at: TEST_NOW_MS,
+    };
+    candidate.id = storage
+        .save_trait(&candidate)
+        .await
+        .expect("落库候选 fixture 应成功");
+
+    let mut events: Vec<MemoryEvent> = (1..=5)
+        .map(|i| make_event(i, "尽责,任务", 0.8, 0.6))
+        .collect();
+    // 证据表对 event_id 有外键约束：先落库事件并回填真实 id（persona 指向本用例）
+    for ev in events.iter_mut() {
+        ev.persona_uid = "persona-candidate".into();
+        let id = storage.save_event(ev).await.expect("落库事件应成功");
+        ev.id = id;
+    }
+
+    let result = run_phase_c_update(
+        &ConfidenceConfig::default(),
+        &DriftConfig::default(),
+        &storage,
+        "persona-candidate",
+        std::slice::from_ref(&candidate),
+        &events,
+        true,
+    )
+    .await
+    .expect("Phase C 应成功");
+
+    assert_eq!(result.traits_updated, 1, "候选应参与置信度更新");
+    assert!(result.evidence_saved > 0, "候选应累积证据");
+
+    let row = storage
+        .list_traits_by_persona_all_statuses("persona-candidate")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == candidate.id)
+        .expect("候选行应存在");
+    assert!(row.confidence > 0.01, "候选置信度应随证据上升");
+    assert_eq!(
+        row.status,
+        TraitStatus::Candidate,
+        "Phase C 不改写状态，转正交给下限收敛"
+    );
+
+    let (active, _) = apply_confidence_floor(&storage, "persona-candidate")
+        .await
+        .unwrap();
+    assert_eq!(active, 1, "回升到下限之上应由收敛转正");
 }

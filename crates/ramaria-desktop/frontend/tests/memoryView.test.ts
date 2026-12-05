@@ -28,6 +28,7 @@ import type {
 } from '../src/core/api/dto'
 import { setTauriRuntime, type TauriRuntime } from '../src/core/transport'
 import { useAppStore } from '../src/stores/app'
+import MemoryL3Panel from '../src/views/memory/MemoryL3Panel.vue'
 import MemoryView from '../src/views/memory/index.vue'
 
 const NOW = Date.now()
@@ -674,6 +675,46 @@ describe('记忆视图', () => {
     await button(wrapper, '重载画像').trigger('click')
     await flushPromises()
     expect(calls.some((call) => call.command === 'refresh_persona')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('L3 三层全空只渲染单一空态，不出现逐层占位', async () => {
+    const wrapper = mount(MemoryL3Panel, {
+      props: {
+        profile: profile([], [], []),
+        status: status({ n_total_eff: 0, active_trait_count: 0 }),
+        detailId: null,
+        evidence: {},
+        reloading: false,
+      },
+    })
+
+    expect(wrapper.text()).toContain('尚未生成性格画像')
+    expect(wrapper.text()).toContain('完成对话后会自动归纳')
+    expect(wrapper.text()).not.toContain('底色层')
+    expect(wrapper.text()).not.toContain('主色调层')
+    expect(wrapper.text()).not.toContain('点缀层')
+    expect(wrapper.text()).not.toContain('该层暂无性格标签。')
+    wrapper.unmount()
+  })
+
+  it('L3 单层为空时保留该层说明', async () => {
+    const wrapper = mount(MemoryL3Panel, {
+      props: {
+        profile: profile([trait()], [], []),
+        status: status(),
+        detailId: null,
+        evidence: {},
+        reloading: false,
+      },
+    })
+
+    expect(wrapper.text()).toContain('底色层')
+    expect(wrapper.text()).toContain('主色调层')
+    expect(wrapper.text()).toContain('点缀层')
+    expect(wrapper.text()).not.toContain('尚未生成性格画像')
+    const placeholders = wrapper.text().split('该层暂无性格标签。').length - 1
+    expect(placeholders).toBe(2)
     wrapper.unmount()
   })
 

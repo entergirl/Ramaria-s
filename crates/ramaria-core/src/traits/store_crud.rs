@@ -1469,6 +1469,19 @@ pub trait StoreCrud: Send + Sync {
         &self,
         persona_uid: &str,
     ) -> RamariaResult<Vec<PersonalityTrait>>;
+    /// 按 persona 列举全部状态的性格标签（active / candidate / deprecated / historical）。
+    ///
+    /// 职责:
+    /// - 供状态收敛与诊断读取候选/废弃条目；注入与画像展示仍只取 active 列表。
+    ///
+    /// 默认实现:
+    /// - 委托 [`Self::list_traits_by_persona`]（仅 active），存量 mock 无需实现即可编译。
+    async fn list_traits_by_persona_all_statuses(
+        &self,
+        persona_uid: &str,
+    ) -> RamariaResult<Vec<PersonalityTrait>> {
+        self.list_traits_by_persona(persona_uid).await
+    }
     /// 按 id 查询单条性格标签（不按 persona 过滤、不按状态过滤）。
     ///
     /// 职责:

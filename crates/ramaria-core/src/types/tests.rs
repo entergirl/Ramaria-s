@@ -362,6 +362,10 @@ fn trait_status_serde() {
         r#""active""#
     );
     assert_eq!(
+        serde_json::to_string(&TraitStatus::Candidate).unwrap(),
+        r#""candidate""#
+    );
+    assert_eq!(
         serde_json::to_string(&TraitStatus::Deprecated).unwrap(),
         r#""deprecated""#
     );

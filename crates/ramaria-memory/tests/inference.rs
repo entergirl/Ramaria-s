@@ -15,12 +15,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ramaria_core::{
     traits::{ChatRequest, LlmProvider, StoreCrud},
-    types::{MemoryEvent, PersonalityTrait, Presentation, TraitLayer, TraitSource, TraitStatus},
+    types::{
+        MemoryEvent, PersonalityTrait, Presentation, TraitHistoryAction, TraitLayer, TraitSource,
+        TraitStatus,
+    },
 };
 use ramaria_memory::inference::{
-    CategoryStats, CrossCategoryMetrics, InferrerConfig, MotiveStats, PhaseBSource,
+    CategoryStats, CrossCategoryMetrics, InferrerConfig, LayerAdmission, MotiveStats, PhaseBSource,
     RepresentativeEvent, StatsConfig, StatsSummary, TentativePromotionConfig,
-    promote_tentative_events, run_phase_a_stats, run_phase_b_inference, run_phase_c_update,
+    apply_confidence_floor, promote_tentative_events, run_phase_a_stats, run_phase_b_inference,
+    run_phase_c_update,
 };
 
 use common::mock_store::{MockFailingLlm, MockStorage};
@@ -246,6 +250,7 @@ fn make_stats_summary() -> StatsSummary {
             category: "工作".into(),
         }],
         motive_stats: Vec::new(),
+        layer_admission: LayerAdmission::default(),
     }
 }
 
@@ -597,6 +602,7 @@ fn make_m4_stats_summary() -> StatsSummary {
                 avg_salience: 0.70,
             },
         ],
+        layer_admission: LayerAdmission::default(),
     }
 }
 

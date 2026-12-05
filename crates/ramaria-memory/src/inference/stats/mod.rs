@@ -7,6 +7,7 @@
 //! - A3 按分类聚合 / E 动机二次分组: 校准加权均值/方差/有效样本量（category.rs）。
 //! - A6 跨分类高阶指标: 情绪稳定性、叙事一致性、态度矛盾、share 偏度/峰度（cross.rs）。
 //! - A7 代表性事件选取: 每分类取 salience 最高的代表性事件（representative.rs）。
+//! - 分层准入: 按分类级 n_eff / 效价离散度产出 base/primary/accent 三层允许集合（layer.rs）。
 //! - 主编排 run_phase_a_stats: 收口 A1/A3/A6/A7/E 为 StatsSummary（run.rs）。
 //! - 通用加权统计原语 weighted.rs 供各子模块共享。
 //! - 纯数值计算，零 I/O，不依赖数据库或异步运行时，所有输入由调用方传入。
@@ -21,6 +22,7 @@ mod admission;
 mod category;
 mod config;
 mod cross;
+mod layer;
 mod representative;
 mod run;
 mod weighted;
@@ -48,6 +50,10 @@ pub use config::{
 pub use cross::{
     compute_cross_category_metrics, compute_emotional_stability, compute_narrative_consistency,
     compute_share_kurtosis, compute_share_skewness,
+};
+pub use layer::{
+    ACCENT_MIN_N_EFF, BASE_MAX_VALENCE_STD, BASE_MIN_N_EFF, LayerAdmission, LayerCandidate,
+    PRIMARY_MIN_N_EFF, RejectedCategory, compute_layer_admission, match_category,
 };
 pub use representative::select_representative_events;
 pub use run::run_phase_a_stats;

@@ -26,9 +26,9 @@ pub(super) use session::step_resolve_session;
 
 use ramaria_core::config::RamariaConfig;
 use ramaria_core::error::RamariaResult;
-use ramaria_core::traits::{ChatMessage, ChatRequest};
+use ramaria_core::traits::{ChatMessage, ChatRequest, StorageBackend};
 use ramaria_core::types::{
-    Message, MessageRole, MessageSource, Session, is_social_channel, new_id,
+    Message, MessageRole, MessageSource, Session, TraitStatus, is_social_channel, new_id,
 };
 use ramaria_memory::chat::{MaterialLoadMask, PromptMaterialInputs, SegmentStyle};
 use uuid::Uuid;
@@ -309,6 +309,7 @@ pub(super) async fn prepare_request(
         observation.injected_tokens =
             text_tokens(memory_context.as_deref()) + text_tokens(utt_context.as_deref());
         observation.utt_chars = text_chars(utt_context.as_deref());
+        observation.l3_traits = count_active_traits(storage, &persona, eval).await;
     }
 
     // ---- 13. Token 预算与 ChatRequest ----
@@ -347,6 +348,32 @@ pub(super) async fn prepare_request(
         recall: recall_observation,
     })
 }
+
+/// 评测记录：画像层可注入的活跃标签数。
+///
+/// 说明:
+/// - 产品路径（`eval=None`）与画像掩码关闭时返回 0，不查库；
+/// - 读取失败记 warn 并按 0 记录，不阻塞生成。
+async fn count_active_traits(
+    storage: &dyn StorageBackend,
+    persona: &str,
+    eval: Option<&EvalChatOptions>,
+) -> usize {
+    if !eval.is_some_and(|options| options.mask.l3) {
+        return 0;
+    }
+    match storage.list_traits_by_persona(persona).await {
+        Ok(traits) => traits
+            .iter()
+            .filter(|trait_row| trait_row.status == TraitStatus::Active)
+            .count(),
+        Err(error) => {
+            tracing::warn!(persona, error = %error, "画像层标签计数失败，按 0 记录");
+            0
+        }
+    }
+}
+
 pub(super) fn normalize_persona(persona: Option<&str>) -> String {
     persona
         .map(str::trim)

@@ -641,7 +641,7 @@ async fn scheduled_check_default_l3_days_behavior() {
 /// 但本轮仍产出活跃 trait）不是首轮，必须继续执行漂移检测。
 #[test]
 fn keep_only_round_is_not_first_round() {
-    use ramaria_memory::inference::{PhaseBResult, PhaseBSource};
+    use ramaria_memory::inference::{LayerAdmissionDiagnostics, PhaseBResult, PhaseBSource};
 
     let keep_only = PhaseBResult {
         traits_saved: 0,
@@ -650,6 +650,7 @@ fn keep_only_round_is_not_first_round() {
         source: PhaseBSource::LlmInference,
         trait_ids: vec![1, 2],
         traits: vec![],
+        layer_admission: LayerAdmissionDiagnostics::default(),
     };
     assert!(
         !is_first_inference_round(&keep_only),
@@ -663,6 +664,7 @@ fn keep_only_round_is_not_first_round() {
         source: PhaseBSource::MockFallback,
         trait_ids: vec![],
         traits: vec![],
+        layer_admission: LayerAdmissionDiagnostics::default(),
     };
     assert!(
         is_first_inference_round(&no_trait),

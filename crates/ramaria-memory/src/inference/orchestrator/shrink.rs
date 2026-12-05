@@ -234,7 +234,9 @@ pub async fn apply_layered_shrinkage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::stats::{CategoryStats, CrossCategoryMetrics, StatsSummary};
+    use crate::inference::stats::{
+        CategoryStats, CrossCategoryMetrics, LayerAdmission, StatsSummary,
+    };
     use crate::l1::mock::MockStorage;
     use ramaria_core::types::PersonaEventAggregate;
 
@@ -285,6 +287,7 @@ mod tests {
             },
             representative_events: Vec::new(),
             motive_stats: Vec::new(),
+            layer_admission: LayerAdmission::default(),
         }
     }
 

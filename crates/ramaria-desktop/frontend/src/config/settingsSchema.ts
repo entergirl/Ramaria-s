@@ -54,4 +54,6 @@ export const INTERNAL_KEYS = [
   'paths.config_dir',
   'paths.log_dir',
   'paths.vector_index_dir',
+  // 衰减总开关只用于评测对照与长程探针，产品固定启用，不在设置页暴露。
+  'decay.enabled',
 ] as const

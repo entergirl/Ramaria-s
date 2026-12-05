@@ -1,7 +1,7 @@
 //! crates/ramaria-memory/src/inference/orchestrator/phase_c.rs - Phase C 置信度更新 + 漂移检测编排
 //!
 //! 设计特点:
-//! - run_phase_c_update: 加载活跃 traits 与证据 → 按语义匹配度分配新事件 → 置信度更新 → 持久化 → 漂移检测。
+//! - run_phase_c_update: 加载生效与候选 traits 及其证据 → 按语义匹配度分配新事件 → 置信度更新 → 持久化 → 漂移检测。
 //! - Manual 来源 trait 豁免：不参与证据分配 / 不做证据查询 / 不更新置信度 / 不挂证据（单一过滤点覆盖）。
 //! - detect_and_summarize_drift: 对比 cluster_snapshots 旧分布（上一轮已吸收分布）与当前事件分布，产出 DriftSummary。
 //! - 真实分布恢复未启用 / 旧分布缺失 / 无判别信息的分类显式跳过，带 skipped_count 标注，不生成占位假数据。
@@ -32,7 +32,7 @@ use super::types::PhaseCResult;
 /// 执行 Phase C 更新：置信度更新 + 漂移检测 + 持久化。
 ///
 /// 流程:
-/// 1. 从 DB 加载当前 persona 的活跃 trait 及其证据记录。
+/// 1. 从 DB 加载当前 persona 的生效与候选 trait 及其证据记录。
 /// 2. 使用新事件数据计算置信度更新（E_total、C、conf）。
 /// 3. 执行漂移检测（对比 cluster_snapshots 中的旧分布与新事件分布）。
 /// 4. 首轮推断跳过漂移检测（无旧分布可对比）。
@@ -76,23 +76,26 @@ pub async fn run_phase_c_update(
     }
 
     // ---- 1. 加载已有 traits 和证据 ----
+    // 生效与候选都参与证据累积：候选靠新增证据回升到下限之上，才能由收敛转正；
+    // 废弃 / 历史条目不参与（不复活）。
     let stored_traits = storage
-        .list_traits_by_persona(&persona_owned)
+        .list_traits_by_persona_all_statuses(&persona_owned)
         .await
         .map_err(|e| {
             error!(persona_uid = %persona_owned, error = %e, "Phase C: 加载 traits 失败");
             e
         })?;
 
-    // 只处理活跃 trait；Manual 来源豁免（不参与证据分配 / 不更新置信度 / 不挂证据）。
+    // 只处理生效与候选 trait；Manual 来源豁免（不参与证据分配 / 不更新置信度 / 不挂证据）。
     // 豁免只停增量：命中前已挂的历史证据不清理，查询仍可见。
-    let active_traits: Vec<&PersonalityTrait> = stored_traits
+    let tracked_traits: Vec<&PersonalityTrait> = stored_traits
         .iter()
-        .filter(|t| t.status == TraitStatus::Active && t.source != TraitSource::Manual)
+        .filter(|t| matches!(t.status, TraitStatus::Active | TraitStatus::Candidate))
+        .filter(|t| t.source != TraitSource::Manual)
         .collect();
 
-    if active_traits.is_empty() {
-        info!(persona_uid = %persona_owned, "Phase C: 无活跃 trait，跳过");
+    if tracked_traits.is_empty() {
+        info!(persona_uid = %persona_owned, "Phase C: 无可跟踪 trait，跳过");
         return Ok(PhaseCResult {
             traits_updated: 0,
             evidence_saved: 0,
@@ -105,7 +108,7 @@ pub async fn run_phase_c_update(
 
     // ---- 2. 为每个 trait 加载证据记录 ----
     let mut trait_states: Vec<(i64, f64, Vec<TraitEvidence>)> = Vec::new();
-    for t in &active_traits {
+    for t in &tracked_traits {
         let evidence = storage
             .list_evidence_by_trait(t.id)
             .await
@@ -119,7 +122,7 @@ pub async fn run_phase_c_update(
     // ---- 3. 准备新事件数据（按语义匹配度分配事件） ----
     // 基于事件关键词与 trait 标签的文本重叠计算匹配度，
     // 仅将匹配度 > 阈值的事件分配给对应 trait，score = valence × relevance。
-    let n_traits = active_traits.len();
+    let n_traits = tracked_traits.len();
     let mut new_event_data_by_trait: Vec<Vec<(f64, i64)>> = vec![vec![]; n_traits];
     let mut new_event_scores_by_trait: Vec<Vec<f64>> = vec![vec![]; n_traits];
 
@@ -137,7 +140,7 @@ pub async fn run_phase_c_update(
             .filter(|s| !s.is_empty())
             .collect();
 
-        for (i, t) in active_traits.iter().enumerate() {
+        for (i, t) in tracked_traits.iter().enumerate() {
             // 计算该事件与该 trait 的语义匹配度
             // 同时匹配 trait_label（如"尽责"）和 meaning（如"对任务有强烈的完成意愿"）
             let relevance =
@@ -196,7 +199,7 @@ pub async fn run_phase_c_update(
 
     // ---- 6. 保存证据记录 ----
     let mut evidence_saved = 0usize;
-    for (i, t) in active_traits.iter().enumerate() {
+    for (i, t) in tracked_traits.iter().enumerate() {
         let trait_id = t.id;
         for (j, event) in events.iter().enumerate() {
             // 跳过无效的事件 ID

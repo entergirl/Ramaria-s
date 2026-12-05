@@ -11,7 +11,7 @@
 use ramaria_core::error::{RamariaError, RamariaResult};
 use ramaria_core::privacy::mask_id;
 use ramaria_core::traits::StorageBackend;
-use ramaria_core::types::TraitLayer;
+use ramaria_core::types::{TraitLayer, TraitStatus};
 use ramaria_memory::preset::{
     ExampleEntry, FactEntry, IdentitySection, KindSource, ParsedPreset, PersonaSection,
     PresetFormat, PresetParseContext, PromptPatch, RuleEntry, TraitEntry, TraitsSection,
@@ -160,6 +160,10 @@ async fn collect_traits(storage: &dyn StorageBackend, uid: &str) -> RamariaResul
     let mut traits = TraitsSection::default();
 
     for row in storage.list_traits_by_persona(uid).await? {
+        // 只导出生效条目：候选与废弃条目不属于当前画像
+        if row.status != TraitStatus::Active {
+            continue;
+        }
         if row.trait_label.trim().is_empty() || row.meaning.trim().is_empty() {
             continue;
         }

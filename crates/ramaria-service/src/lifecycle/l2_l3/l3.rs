@@ -4,13 +4,16 @@
 //! - `check_l3_trigger`：计数线（未吸收事件数 ≥ 阈值）或时间线（最早事件超龄）任一满足 → 推断
 //! - 全流程：Phase A 统计 + 分层收缩 → Phase B LLM 推断 → Phase C 置信度更新 + 漂移检测
 //! - 快照语义：Phase C 后、事件吸收前写入本轮分布，作为下一轮漂移检测的旧分布基准
+//! - 置信度下限：Phase C 之后统一收敛 active/candidate 两态，首轮/增量/强制重跑共用
 //! - 首轮判定：以"本轮是否产出活跃 trait"为准（Keep-only 稳定轮必须继续漂移检测）
 //! - 降级纪律：Phase B / C 失败不阻塞事件吸收标记，仅记日志后继续；日志只记 persona 与计数
 //! - 运行计数：正常走完 Phase A→B→C 返回本轮标签与吸收计数，提前退出返回 `None`
+//! - 强制重跑：可对全部事件（含已吸收）执行同一流程，且不吸收事件、不写分布快照
 
 use std::sync::atomic::AtomicBool;
 
-use ramaria_core::types::now_ms;
+use ramaria_core::types::{MemoryEvent, now_ms};
+use ramaria_memory::inference::PhaseBSource;
 use ramaria_memory::job::{JobManager, JobType};
 use tracing::{debug, error, info, warn};
 
@@ -24,13 +27,20 @@ use crate::engine::Engine;
 ///
 /// 字段约定:
 /// - `traits_saved` / `traits_updated` / `traits_deprecated`: Phase B 的三类写入计数；
-/// - `events_absorbed`: 本轮标记为已吸收的事件条数。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// - `traits_active` / `traits_candidate`: 置信度下限收敛后的两态条目数（收敛失败为 0）；
+/// - `events_in`: 本轮参与 Phase A 统计的事件条数；
+/// - `events_absorbed`: 本轮标记为已吸收的事件条数（强制重跑为 0）；
+/// - `source`: 本轮 Phase B 的推断来源；提前退出为 `None`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct L3RunSummary {
     pub traits_saved: usize,
     pub traits_updated: usize,
     pub traits_deprecated: usize,
+    pub traits_active: usize,
+    pub traits_candidate: usize,
+    pub events_in: usize,
     pub events_absorbed: usize,
+    pub source: Option<PhaseBSource>,
 }
 
 /// 检查 L3 性格推断触发条件。
@@ -120,25 +130,66 @@ pub(crate) async fn check_l3_trigger(
 ///   `cold_start_cross_user_prior` 开关控制，见函数内接线）。
 /// - Phase B: LLM 三步结构化推断（注入因果链特征 + 动机维度）
 /// - Phase C: 校准化置信度更新 + 四维度漂移检测
+/// - Phase C 后、事件吸收前：置信度下限收敛（active / candidate 两态）
 /// - Phase C 后、事件吸收前：把本轮分布写入 cluster_snapshots（存档上一期），
 ///   作为下一轮漂移检测对比的旧分布基准（避免同轮自比）。
+///
+/// 参数:
+/// - `engine`: 服务层引擎。
+/// - `persona_uid`: 目标人格。
+///
+/// 返回:
+/// - `Some(..)`: 走完 Phase A→B→C 的本轮计数；
+/// - `None`: 无未吸收事件或 Phase B 失败。
 pub(super) async fn run_l3_inference(engine: &Engine, persona_uid: &str) -> Option<L3RunSummary> {
     let storage = engine.storage_ref().as_ref();
-    let persona_owned = persona_uid.to_string();
 
     // 取未吸收事件列表
-    let events = match storage.list_unabsorbed_events(&persona_owned).await {
+    let events = match storage.list_unabsorbed_events(persona_uid).await {
         Ok(e) => e,
         Err(e) => {
-            error!(persona_uid = %persona_owned, %e, "L3 推断：查询事件失败");
+            error!(persona_uid = %persona_uid, %e, "L3 推断：查询事件失败");
             return None;
         }
     };
 
     if events.is_empty() {
-        debug!(persona_uid = %persona_owned, "L3 推断：无未吸收事件，跳过");
+        debug!(persona_uid = %persona_uid, "L3 推断：无未吸收事件，跳过");
         return None;
     }
+
+    run_l3_inference_with_events(engine, persona_uid, &events, true).await
+}
+
+/// 以调用方给定的事件集合执行 L3 推断主体（Phase A→B→C）。
+///
+/// 参数:
+/// - `engine`: 服务层引擎。
+/// - `persona_uid`: 目标人格。
+/// - `events`: 本轮参与统计与推断的事件（由调用方按模式选定）。
+/// - `absorb`: 是否在流程末尾把事件标记为已吸收并写入本轮分布快照。
+///
+/// 返回:
+/// - `Some(..)`: 走完 Phase A→B→C 的本轮计数；
+/// - `None`: 事件为空或 Phase B 失败。
+///
+/// 说明:
+/// - `absorb = false`（强制重跑）跳过事件吸收与分布快照写入：快照语义是
+///   "已吸收画像分布"，未改变吸收状态时写入会让下一轮常规推断把同一批事件
+///   重复计入旧分布基准，导致漂移检测自比。
+pub(crate) async fn run_l3_inference_with_events(
+    engine: &Engine,
+    persona_uid: &str,
+    events: &[MemoryEvent],
+    absorb: bool,
+) -> Option<L3RunSummary> {
+    if events.is_empty() {
+        debug!(persona_uid = %persona_uid, "L3 推断：事件为空，跳过");
+        return None;
+    }
+
+    let storage = engine.storage_ref().as_ref();
+    let persona_owned = persona_uid.to_string();
 
     // ---- 创建 JobManager 任务记录（可观测性） ----
     let job_manager = JobManager::with_defaults(storage);
@@ -177,7 +228,7 @@ pub(super) async fn run_l3_inference(engine: &Engine, persona_uid: &str) -> Opti
     };
 
     let stats_config = StatsConfig::default();
-    let mut stats_summary = run_phase_a_stats(&events, &stats_config);
+    let mut stats_summary = run_phase_a_stats(events, &stats_config);
 
     info!(
         persona_uid = %persona_owned,
@@ -289,7 +340,7 @@ pub(super) async fn run_l3_inference(engine: &Engine, persona_uid: &str) -> Opti
         storage,
         &persona_owned,
         &phase_b_result.traits,
-        &events,
+        events,
         is_first_round,
     )
     .await
@@ -310,6 +361,31 @@ pub(super) async fn run_l3_inference(engine: &Engine, persona_uid: &str) -> Opti
         }
     };
 
+    // ---- 置信度下限收敛（Phase C 之后、事件吸收之前） ----
+    // 首轮 / 增量 / 强制重跑共用同一步：低于下限的条目降为候选，回升的恢复生效；
+    // 失败保持原状态，不阻塞快照与事件吸收。
+    use ramaria_memory::inference::apply_confidence_floor;
+
+    let (traits_active, traits_candidate) =
+        match apply_confidence_floor(storage, &persona_owned).await {
+            Ok(counts) => counts,
+            Err(e) => {
+                warn!(
+                    persona_uid = %persona_owned,
+                    error = %e,
+                    "L3 置信度下限收敛失败（保持原状态）"
+                );
+                (0, 0)
+            }
+        };
+
+    info!(
+        persona_uid = %persona_owned,
+        traits_active,
+        traits_candidate,
+        "L3 置信度下限收敛完成"
+    );
+
     // ---- 持久化本轮画像分布快照（作为下一轮漂移检测的旧分布基准） ----
     // 语义：快照 = "上一轮已吸收画像分布"，供下一轮 Phase C 漂移检测对比。
     // 因此写入必须在 Phase C 之后、事件吸收标记之前；本轮事件无论 Phase C 成败
@@ -317,65 +393,73 @@ pub(super) async fn run_l3_inference(engine: &Engine, persona_uid: &str) -> Opti
     // 更早轮次的分布（同轮自比 / 跨轮累积均值）。
     // 注意：stats_summary.categories 已在 Phase A 后经分层收缩（含跨用户先验），
     // 写入快照的是收缩后分布——与"统计 → 分层收缩 → 写快照 / Phase B"的顺序一致。
+    // 强制重跑（`absorb=false`）不改变事件吸收状态，快照基准与"已吸收分布"不再
+    // 对应，故不写入，避免下一轮常规推断把同一批事件重复计入旧分布。
     let mut snapshot_count = 0usize;
-    for cat_stats in &stats_summary.categories {
-        let snapshot_json = serde_json::json!({
-            "category": cat_stats.category,
-            "event_count": cat_stats.event_count,
-            "n_effective": cat_stats.n_eff,
-            "valence_mean": cat_stats.valence_mean,
-            "valence_std": cat_stats.valence_std,
-            "share_mean": cat_stats.share_mean,
-        });
+    if absorb {
+        for cat_stats in &stats_summary.categories {
+            let snapshot_json = serde_json::json!({
+                "category": cat_stats.category,
+                "event_count": cat_stats.event_count,
+                "n_effective": cat_stats.n_eff,
+                "valence_mean": cat_stats.valence_mean,
+                "valence_std": cat_stats.valence_std,
+                "share_mean": cat_stats.share_mean,
+            });
 
-        let snapshot = ramaria_core::types::ClusterSnapshot {
-            id: 0,
-            persona_uid: persona_owned.clone(),
-            category: cat_stats.category.clone(),
-            cluster_label: format!("cluster_{}", cat_stats.category),
-            samples: Some(snapshot_json.to_string()),
-            count: cat_stats.event_count as i32,
-            is_current: true,
-            created_at: now_ms(),
-            semantic_label: None,
-            semantic_label_embedding: None,
-        };
+            let snapshot = ramaria_core::types::ClusterSnapshot {
+                id: 0,
+                persona_uid: persona_owned.clone(),
+                category: cat_stats.category.clone(),
+                cluster_label: format!("cluster_{}", cat_stats.category),
+                samples: Some(snapshot_json.to_string()),
+                count: cat_stats.event_count as i32,
+                is_current: true,
+                created_at: now_ms(),
+                semantic_label: None,
+                semantic_label_embedding: None,
+            };
 
-        match storage.save_cluster_snapshot(&snapshot).await {
-            Ok(_) => snapshot_count += 1,
-            Err(e) => {
-                warn!(
-                    persona_uid = %persona_owned,
-                    category = %cat_stats.category,
-                    error = %e,
-                    "写入聚类快照失败（单条跳过，不影响其他分类）"
-                );
+            match storage.save_cluster_snapshot(&snapshot).await {
+                Ok(_) => snapshot_count += 1,
+                Err(e) => {
+                    warn!(
+                        persona_uid = %persona_owned,
+                        category = %cat_stats.category,
+                        error = %e,
+                        "写入聚类快照失败（单条跳过，不影响其他分类）"
+                    );
+                }
             }
         }
+
+        info!(
+            persona_uid = %persona_owned,
+            job_id,
+            snapshot_count,
+            total_categories = stats_summary.categories.len(),
+            "L3 画像分布快照已写入（作为下一轮漂移检测的旧分布基准）"
+        );
     }
 
-    info!(
-        persona_uid = %persona_owned,
-        job_id,
-        snapshot_count,
-        total_categories = stats_summary.categories.len(),
-        "L3 画像分布快照已写入（作为下一轮漂移检测的旧分布基准）"
-    );
-
     // ---- 标记事件已吸收 ----
-    let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
-    if !event_ids.is_empty() {
-        match storage.mark_events_absorbed(&event_ids).await {
-            Ok(_) => {
-                info!(
-                    persona_uid = %persona_owned,
-                    event_count = event_ids.len(),
-                    "L3 推断：已标记事件吸收"
-                );
-            }
-            Err(e) => {
-                // 标记幂等：下次 L3 会重新吸收，失败不阻断流程；错误级别提升以便可观测。
-                error!(persona_uid = %persona_owned, error = %e, "L3 推断：标记事件吸收失败");
+    let mut events_absorbed = 0usize;
+    if absorb {
+        let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
+        if !event_ids.is_empty() {
+            match storage.mark_events_absorbed(&event_ids).await {
+                Ok(_) => {
+                    events_absorbed = event_ids.len();
+                    info!(
+                        persona_uid = %persona_owned,
+                        event_count = events_absorbed,
+                        "L3 推断：已标记事件吸收"
+                    );
+                }
+                Err(e) => {
+                    // 标记幂等：下次 L3 会重新吸收，失败不阻断流程；错误级别提升以便可观测。
+                    error!(persona_uid = %persona_owned, error = %e, "L3 推断：标记事件吸收失败");
+                }
             }
         }
     }
@@ -390,6 +474,8 @@ pub(super) async fn run_l3_inference(engine: &Engine, persona_uid: &str) -> Opti
     info!(
         persona_uid = %persona_owned,
         job_id,
+        traits_active,
+        traits_candidate,
         "L3 推断全流程（Phase A→B→C）完成"
     );
 
@@ -397,8 +483,49 @@ pub(super) async fn run_l3_inference(engine: &Engine, persona_uid: &str) -> Opti
         traits_saved: phase_b_result.traits_saved,
         traits_updated: phase_b_result.traits_updated,
         traits_deprecated: phase_b_result.traits_deprecated,
-        events_absorbed: event_ids.len(),
+        traits_active,
+        traits_candidate,
+        events_in: events.len(),
+        events_absorbed,
+        source: Some(phase_b_result.source),
     })
+}
+
+// =========================================================
+// L3 全量事件强制重跑
+// =========================================================
+
+/// 以该人格的全部事件（含已吸收）重跑 L3 画像推断。
+///
+/// 参数:
+/// - `engine`: 服务层引擎。
+/// - `persona_uid`: 目标人格。
+///
+/// 返回:
+/// - `Some(..)`: 走完 Phase A→B→C 的本轮计数（`events_absorbed` 恒为 0）；
+/// - `None`: 无事件或 Phase B 失败。
+///
+/// 说明:
+/// - 事件列表不分页：`limit = -1` 为 SQLite 的全量语义，避免大库下按页截断
+///   导致画像只基于最近一批事件；
+/// - 不标记事件吸收、不写分布快照，其余流程与常规触发一致。
+pub(crate) async fn run_l3_full(engine: &Engine, persona_uid: &str) -> Option<L3RunSummary> {
+    let storage = engine.storage_ref().as_ref();
+
+    let events = match storage.list_events_by_persona(persona_uid, 0, -1).await {
+        Ok(e) => e,
+        Err(e) => {
+            error!(persona_uid = %persona_uid, %e, "L3 强制重跑：查询事件失败");
+            return None;
+        }
+    };
+
+    if events.is_empty() {
+        debug!(persona_uid = %persona_uid, "L3 强制重跑：无事件，跳过");
+        return None;
+    }
+
+    run_l3_inference_with_events(engine, persona_uid, &events, false).await
 }
 
 // =========================================================

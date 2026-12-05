@@ -315,3 +315,302 @@ async fn phase_c_confidence_and_evidence() {
         assert!(t.evidence > 1.0, "evidence 应在 Phase C 后被更新");
     }
 }
+
+// =========================================================
+// 画像历史写入（Add / Update / Deprecate）
+// =========================================================
+
+/// 历史用例的 Step 3 回复：既有「工作-持续投入」换含义（Update）、
+/// 新增「社交-外向」（Add），并让同层同分类的旧 accent（社交-温和）失去替代（Deprecate）。
+const HISTORY_STEP3_JSON: &str = r#"[
+    {
+        "layer": "base",
+        "trait_label": "工作-持续投入",
+        "meaning": "对工作保持持续投入并主动承担",
+        "not_meaning": null,
+        "trigger": null,
+        "suppress": null,
+        "related": null,
+        "seq": 0
+    },
+    {
+        "layer": "accent",
+        "trait_label": "社交-外向",
+        "meaning": "在熟悉的小圈子里主动发起话题",
+        "not_meaning": null,
+        "trigger": "小圈子聚会",
+        "suppress": "陌生场合",
+        "related": null,
+        "seq": 0
+    }
+]"#;
+
+/// Phase B 三类动作各写一条画像历史：分类与证据增量有值，Deprecate 增量为 0；
+/// 未命中的 Manual 条目保持生效且不写废弃历史。
+#[tokio::test]
+async fn phase_b_records_history_for_add_update_deprecate() {
+    use ramaria_storage::SqliteStorage;
+
+    let db = ramaria_testkit::db().await;
+    let pool = db.pool().clone();
+    let storage = SqliteStorage::new(pool.clone());
+    let uid = common::create_persona(&storage, "char-history", "历史").await;
+
+    // 旧条目：可更新的生效条目、待废弃的 accent、以及 Manual 锚点
+    let mut update_target = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Base,
+        "工作-持续投入".into(),
+        "旧含义".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    update_target.evidence = 0.5;
+    storage.save_trait(&update_target).await.unwrap();
+
+    let mut stale_accent = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Accent,
+        "社交-温和".into(),
+        "待人温和".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    stale_accent.evidence = 1.0;
+    let stale_id = storage.save_trait(&stale_accent).await.unwrap();
+
+    let mut manual_anchor = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Accent,
+        "社交-幽默".into(),
+        "用自嘲化解尴尬".into(),
+        TraitSource::Manual,
+        1,
+    );
+    manual_anchor.evidence = 1.0;
+    let manual_id = storage.save_trait(&manual_anchor).await.unwrap();
+
+    let llm = MultiStepLlm::new(vec![
+        step1_reply(),
+        step2_reply(),
+        HISTORY_STEP3_JSON.to_string(),
+    ]);
+    let stats = make_stats_summary();
+    let result = run_phase_b_inference(
+        &llm,
+        &storage,
+        &stats,
+        &uid,
+        &InferrerConfig::default(),
+        true,
+    )
+    .await
+    .expect("Phase B 应成功");
+    assert_eq!(result.traits_saved, 1, "新标签应写一行");
+    assert_eq!(result.traits_updated, 1, "换含义的旧标签应被更新");
+    assert_eq!(result.traits_deprecated, 1, "失去替代的 accent 应废弃");
+
+    let rows = ramaria_storage::repo::traits::list_history_by_persona(&pool, &uid)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3, "Add / Update / Deprecate 各写一条历史");
+
+    let action_row = |action: TraitHistoryAction| {
+        rows.iter()
+            .find(|row| row.action == action)
+            .expect("对应动作的历史应存在")
+    };
+
+    let added = action_row(TraitHistoryAction::Add);
+    assert_eq!(added.category.as_deref(), Some("社交"), "新增历史应有分类");
+    assert!(added.evidence_delta > 0.0, "新增历史的证据增量应有值");
+
+    let updated = action_row(TraitHistoryAction::Update);
+    assert_eq!(
+        updated.trait_label, "工作-持续投入",
+        "更新历史指向被改写的标签"
+    );
+    assert_eq!(
+        updated.category.as_deref(),
+        Some("工作"),
+        "更新历史应有分类"
+    );
+    assert!(
+        updated.evidence_delta > 0.0,
+        "更新历史的证据增量应按新旧差值记录"
+    );
+
+    let deprecated = action_row(TraitHistoryAction::Deprecate);
+    assert_eq!(deprecated.trait_id, stale_id);
+    assert_eq!(
+        deprecated.category.as_deref(),
+        Some("社交"),
+        "废弃历史应有分类"
+    );
+    assert_eq!(deprecated.evidence_delta, 0.0, "废弃不改变证据量");
+    assert_eq!(deprecated.status, TraitStatus::Deprecated);
+
+    // Manual 未命中：状态保持生效，且不写废弃历史
+    let traits = storage
+        .list_traits_by_persona_all_statuses(&uid)
+        .await
+        .unwrap();
+    let manual_row = traits
+        .iter()
+        .find(|t| t.id == manual_id)
+        .expect("Manual 行应存在");
+    assert_eq!(
+        manual_row.status,
+        TraitStatus::Active,
+        "Manual 条目保持生效"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.action == TraitHistoryAction::Deprecate && row.trait_id == manual_id),
+        "Manual 不应产生废弃历史"
+    );
+}
+
+// =========================================================
+// 候选生命周期与行数收敛
+// =========================================================
+
+/// 低置信度的同标签 Step 3 回复：更新后仍低于置信度下限。
+const LOW_CONF_STEP3_JSON: &str = r#"[
+    {
+        "layer": "base",
+        "trait_label": "工作-持续投入",
+        "meaning": "对工作保持持续投入并主动承担",
+        "not_meaning": null,
+        "trigger": null,
+        "suppress": null,
+        "related": null,
+        "seq": 0,
+        "confidence": 0.01
+    }
+]"#;
+
+/// 生效条目同 label 再次命中：原地改写该行，行数不增。
+#[tokio::test]
+async fn phase_b_update_keeps_single_row_per_label() {
+    use ramaria_storage::SqliteStorage;
+
+    let storage: SqliteStorage = common::mem_storage().await;
+    let uid = common::create_persona(&storage, "char-dedup", "去重").await;
+
+    let mut old = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Base,
+        "工作-持续投入".into(),
+        "旧含义".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    old.confidence = 0.5;
+    let old_id = storage.save_trait(&old).await.unwrap();
+
+    let llm = MultiStepLlm::new(vec![
+        step1_reply(),
+        step2_reply(),
+        HISTORY_STEP3_JSON.to_string(),
+    ]);
+    let stats = make_stats_summary();
+    let result = run_phase_b_inference(
+        &llm,
+        &storage,
+        &stats,
+        &uid,
+        &InferrerConfig::default(),
+        true,
+    )
+    .await
+    .expect("Phase B 应成功");
+    assert_eq!(result.traits_updated, 1, "同 label 换含义应更新");
+
+    let all = storage
+        .list_traits_by_persona_all_statuses(&uid)
+        .await
+        .unwrap();
+    let rows: Vec<_> = all
+        .iter()
+        .filter(|t| t.trait_label == "工作-持续投入")
+        .collect();
+    assert_eq!(rows.len(), 1, "同 label 更新应原地改写，不新增行");
+    assert_eq!(rows[0].id, old_id, "更新应复用旧行主键");
+    assert_eq!(
+        rows[0].meaning, "对工作保持持续投入并主动承担",
+        "含义应被推断值覆盖"
+    );
+}
+
+/// 候选同 label 再次命中且置信度仍低于下限：更新后保持候选，不写废弃历史。
+#[tokio::test]
+async fn phase_b_candidate_stays_candidate_below_floor() {
+    use ramaria_storage::SqliteStorage;
+
+    let db = ramaria_testkit::db().await;
+    let pool = db.pool().clone();
+    let storage = SqliteStorage::new(pool.clone());
+    let uid = common::create_persona(&storage, "char-candidate", "候选").await;
+
+    let mut old = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Base,
+        "工作-持续投入".into(),
+        "旧含义".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    old.confidence = 0.01;
+    old.status = TraitStatus::Candidate;
+    let old_id = storage.save_trait(&old).await.unwrap();
+
+    let llm = MultiStepLlm::new(vec![
+        step1_reply(),
+        step2_reply(),
+        LOW_CONF_STEP3_JSON.to_string(),
+    ]);
+    let stats = make_stats_summary();
+    let result = run_phase_b_inference(
+        &llm,
+        &storage,
+        &stats,
+        &uid,
+        &InferrerConfig::default(),
+        true,
+    )
+    .await
+    .expect("Phase B 应成功");
+    assert_eq!(result.traits_deprecated, 0, "候选不进入废弃");
+
+    // 置信度下限收敛：仍低于下限 → 维持候选
+    let (_, candidate) = apply_confidence_floor(&storage, &uid).await.unwrap();
+    assert!(candidate > 0, "收敛后应仍有候选条目");
+
+    let all = storage
+        .list_traits_by_persona_all_statuses(&uid)
+        .await
+        .unwrap();
+    let rows: Vec<_> = all
+        .iter()
+        .filter(|t| t.trait_label == "工作-持续投入")
+        .collect();
+    assert_eq!(rows.len(), 1, "候选更新应原地改写，不新增行");
+    assert_eq!(rows[0].id, old_id, "更新应复用旧行主键");
+    assert_eq!(
+        rows[0].status,
+        TraitStatus::Candidate,
+        "低于下限的更新不转正"
+    );
+
+    let history = ramaria_storage::repo::traits::list_history_by_persona(&pool, &uid)
+        .await
+        .unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|row| row.action == TraitHistoryAction::Deprecate),
+        "候选不应产生废弃历史"
+    );
+}

@@ -8,7 +8,8 @@
 //! - 纯字符串拼接，无 I/O 与 LLM 依赖
 
 use crate::inference::stats::{
-    CategoryStats, CrossCategoryMetrics, MotiveStats, RepresentativeEvent, StatsSummary,
+    CategoryStats, CrossCategoryMetrics, LayerAdmission, MotiveStats, RepresentativeEvent,
+    StatsSummary,
 };
 
 use super::types::{CategorySignal, ConsistencyAnalysis, InferrerConfig};
@@ -243,7 +244,7 @@ pub fn build_step1_prompt(
     prompt.push_str("- `signal_label`：必须是性格特征词（如「尽责」「社交回避」「情绪稳定」），");
     prompt.push_str("**不能是话题名**（如「沉浸体验」「系统逻辑」「AI模拟」）。数据不足以支持推断时填 `\"insufficient_data\"`。\n");
     prompt.push_str("- `evidence_citation`：引用具体统计指标（如「n_eff=8.5，valence 均值 0.8，正面占比 90%，主观陈述占比 70%」）。");
-    prompt.push_str("可引用动机维度统计作为补充线索。\n");
+    prompt.push_str("可引用动机维度统计作为补充线索；单条不超过 60 字。\n");
     prompt.push_str("- `stability_judgment`：三选一——\n");
     prompt.push_str("  - `\"stable\"` — n_eff ≥ ");
     prompt.push_str(&config.low_evidence_threshold.to_string());
@@ -264,9 +265,16 @@ pub fn build_step1_prompt(
         .push_str("- stability_judgment 诚实反映数据充分度——n_eff 不足时不要勉强给 \"stable\"\n\n");
 
     // ---- 分类统计数据 ----
+    // 只列权重最高的若干分类：分类粒度过细时（数百个），全量送入会让单次响应超出
+    // 输出上限而被截断，解析失败后整轮降级为规则推断。未列出的分类数据量不足以
+    // 支撑分层，按「数据不足」处理，不参与三层分配。
     prompt.push_str("---\n\n");
     prompt.push_str("# 分类统计数据\n\n");
-    for cat in &stats.categories {
+    prompt.push_str(&format!(
+        "仅列出组权重最高的 {} 个分类；其余分类样本量不足，按数据不足处理，不参与推断。\n\n",
+        STEP1_MAX_CATEGORIES
+    ));
+    for cat in stats.categories.iter().take(STEP1_MAX_CATEGORIES) {
         prompt.push_str(&format_category_stats(cat, config.low_evidence_threshold));
         prompt.push('\n');
     }
@@ -281,22 +289,96 @@ pub fn build_step1_prompt(
     prompt
 }
 
+/// Step 1 单次送入的分类数上限（按组权重降序）。
+///
+/// 分类粒度过细时（数百个）全量送入会让响应超出输出上限而被截断，解析失败后
+/// 整轮降级为规则推断；只保留权重最高的分类，其余按数据不足处理。
+const STEP1_MAX_CATEGORIES: usize = 20;
+
+/// 每层在 Prompt 中最多列出的分类数（按组权重降序）。
+const MAX_ADMISSION_LIST: usize = 10;
+/// 被拒分类最多列出的条数。
+const MAX_REJECTED_LIST: usize = 8;
+
+/// 格式化 Phase A 分层准入结果为 LLM 可读文本。
+///
+/// 说明:
+/// - 各层按组权重降序只列前 `MAX_ADMISSION_LIST` 个，超出部分给出总数。
+/// - 被拒分类给出分类名与门槛原因，避免 LLM 从中提取候选。
+fn format_layer_admission(admission: &LayerAdmission) -> String {
+    let mut s = String::from("## Phase A 层准入（统计结果，必须遵守）\n\n");
+    s.push_str("分层由分类级有效样本量 n_eff 决定：只有下列分类允许进入对应层级。\n");
+    s.push_str(
+        "同一分类可同时出现在 base 与 primary 允许集合，表示该分类可产出两种层级的候选。\n\n",
+    );
+
+    let layers = [
+        ("base", &admission.base),
+        ("primary", &admission.primary),
+        ("accent", &admission.accent),
+    ];
+    for (name, list) in layers {
+        if list.is_empty() {
+            s.push_str(&format!("- {name} 允许分类: 无\n"));
+            continue;
+        }
+        let shown: Vec<String> = list
+            .iter()
+            .take(MAX_ADMISSION_LIST)
+            .map(|c| format!("{} (n_eff {:.2})", c.category, c.n_eff))
+            .collect();
+        let suffix = if list.len() > MAX_ADMISSION_LIST {
+            format!(" 等共 {} 个", list.len())
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            "- {name} 允许分类: {}{}\n",
+            shown.join("、"),
+            suffix
+        ));
+    }
+
+    if admission.rejected.is_empty() {
+        s.push_str("- 被拒分类: 无\n");
+    } else {
+        let shown: Vec<String> = admission
+            .rejected
+            .iter()
+            .take(MAX_REJECTED_LIST)
+            .map(|r| format!("{}（{}）", r.category, r.reason))
+            .collect();
+        let suffix = if admission.rejected.len() > MAX_REJECTED_LIST {
+            format!(" 等共 {} 个", admission.rejected.len())
+        } else {
+            String::new()
+        };
+        s.push_str(&format!("- 被拒分类: {}{}\n", shown.join("、"), suffix));
+    }
+    s.push('\n');
+    s.push_str("若三层允许集合均为空，取组权重最高的分类产出 1 条 primary 候选与 1 条 accent 候选，并在 notes 说明数据不足。\n\n");
+    s
+}
+
 /// 构建 Step 2 prompt：跨分类一致性比较。
 ///
 /// CRAFT 框架:
-/// - Context: 跨分类高阶指标含义说明。
+/// - Context: 跨分类高阶指标含义说明 + Phase A 分层准入结果。
 /// - Role: 整合者视角，从分散信号识别底色/主色调/点缀。
 /// - Action + Format: JSON 输出 base/primary/accent/excluded_categories/notes。
 /// - 新增 excluded_categories 字段 + 3 条特殊处理规则处理 insufficient_data。
+/// - 三层候选只能取自准入允许的分类；任一层允许集合非空时必须产出该层候选。
 ///
 /// 参数:
 /// - `category_signals`: Step 1 输出的逐分类信号。
 /// - `metrics`: 跨分类高阶指标。
 /// - `categories`: 分类统计（用于权重排名参考）。
+/// - `admission`: Phase A 分层准入结果（约束三层候选的来源分类）。
 pub fn build_step2_prompt(
     category_signals: &[CategorySignal],
     metrics: &CrossCategoryMetrics,
     categories: &[CategoryStats],
+    admission: &LayerAdmission,
 ) -> String {
     let mut prompt = String::new();
 
@@ -340,6 +422,9 @@ pub fn build_step2_prompt(
     prompt.push_str(&format_cross_category(metrics));
     prompt.push('\n');
 
+    // ---- Phase A 分层准入 ----
+    prompt.push_str(&format_layer_admission(admission));
+
     // ---- 分类权重排名 ----
     prompt.push_str("# 分类权重排名（贝叶斯收缩后）\n");
     for cat in categories.iter().take(5) {
@@ -365,9 +450,12 @@ pub fn build_step2_prompt(
     prompt.push_str("}\n\n");
 
     prompt.push_str("分层原则：\n");
-    prompt.push_str("- **base_candidates**（底色）：跨 ≥2 个分类一致出现的信号，且这些分类的 sufficient_evidence 均为 true → 可能是跨场景的稳定性格\n");
-    prompt.push_str("- **primary_candidates**（主色调）：仅在权重最高的分类中出现但 n_eff 最充足的信号 → 第一印象特征\n");
-    prompt.push_str("- **accent_candidates**（点缀）：仅在特定分类中出现且 n_eff 较低，或与特定情境强相关的信号 → 条件性特征\n");
+    prompt.push_str("- **base_candidates**（底色）：只能取自上面「base 允许分类」中的信号，要求跨场景稳定；base 允许分类非空时**至少产出 1 条** base 候选\n");
+    prompt.push_str("- **primary_candidates**（主色调）：只能取自上面「primary 允许分类」中的信号；primary 允许分类非空时**至少产出 1 条** primary 候选\n");
+    prompt.push_str("- **accent_candidates**（点缀）：只能取自上面「accent 允许分类」中的信号，或与特定情境强相关的信号\n");
+    prompt.push_str(
+        "- 某一层的允许集合为空时，该层不产出候选；只有三层允许集合全空时才按上面的回退规则处理\n",
+    );
     prompt.push_str("- **excluded_categories**（排除的分类）：signal_label 为 \"insufficient_data\" 或 sufficient_evidence 为 false 的分类，");
     prompt.push_str("不参与三层分配，**仅需列出分类名**\n\n");
 

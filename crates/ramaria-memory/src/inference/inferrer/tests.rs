@@ -7,7 +7,8 @@
 
 use super::*;
 use crate::inference::stats::{
-    CategoryStats, CrossCategoryMetrics, RepresentativeEvent, StatsSummary,
+    CategoryStats, CrossCategoryMetrics, LayerAdmission, LayerCandidate, RejectedCategory,
+    RepresentativeEvent, StatsSummary,
 };
 use ramaria_core::{PersonalityTrait, TraitLayer, TraitSource, TraitStatus};
 
@@ -65,6 +66,7 @@ fn make_test_stats() -> StatsSummary {
             category: "工作".into(),
         }],
         motive_stats: Vec::new(),
+        layer_admission: LayerAdmission::default(),
     }
 }
 
@@ -90,10 +92,51 @@ fn build_step2_prompt_is_valid() {
         &result.category_signals,
         &stats.cross_category,
         &stats.categories,
+        &stats.layer_admission,
     );
     assert!(prompt.contains("base_candidates"));
     assert!(prompt.contains("excluded_categories"));
     assert!(prompt.contains("special处理规则") || prompt.contains("特殊处理"));
+    // 三层准入集合为空时，Prompt 给出组权重最高分类的回退规则
+    assert!(prompt.contains("若三层允许集合均为空"));
+}
+
+#[test]
+fn build_step2_prompt_consumes_layer_admission() {
+    let stats = make_test_stats();
+    let admission = LayerAdmission {
+        base: vec![LayerCandidate {
+            category: "工作".into(),
+            n_eff: 1.5,
+            group_weight: 0.6,
+            valence_std: 0.2,
+        }],
+        primary: Vec::new(),
+        accent: vec![LayerCandidate {
+            category: "社交".into(),
+            n_eff: 0.1,
+            group_weight: 0.4,
+            valence_std: 0.3,
+        }],
+        rejected: vec![RejectedCategory {
+            category: "杂项".into(),
+            reason: "n_eff 0.010 < 0.043（accent 门槛）".into(),
+        }],
+    };
+    let result = mock_infer(&stats, "user-0001");
+    let prompt = build_step2_prompt(
+        &result.category_signals,
+        &stats.cross_category,
+        &stats.categories,
+        &admission,
+    );
+
+    assert!(prompt.contains("## Phase A 层准入"));
+    assert!(prompt.contains("base 允许分类: 工作"));
+    assert!(prompt.contains("primary 允许分类: 无"));
+    assert!(prompt.contains("accent 允许分类: 社交"));
+    assert!(prompt.contains("被拒分类: 杂项"));
+    assert!(prompt.contains("至少产出 1 条"));
 }
 
 #[test]
@@ -152,6 +195,7 @@ fn mock_infer_empty_stats() {
         },
         representative_events: vec![],
         motive_stats: Vec::new(),
+        layer_admission: LayerAdmission::default(),
     };
     let result = mock_infer(&stats, "user-0001");
     assert!(result.category_signals.is_empty());
@@ -258,7 +302,7 @@ fn build_step1_prompt_with_motive_text() {
 fn compute_diff_new_traits() {
     let stats = make_test_stats();
     let result = mock_infer(&stats, "user-0001");
-    let post = post_process_inference(&result, &[], "user-0001");
+    let post = post_process_inference(&result, &[], "user-0001", &stats.categories);
     assert!(!post.to_add.is_empty(), "旧画像为空时所有 trait 应新增");
     assert!(post.to_update.is_empty());
     assert!(post.to_deprecate.is_empty());
@@ -269,7 +313,7 @@ fn compute_diff_matching_traits() {
     let stats = make_test_stats();
     let result = mock_infer(&stats, "user-0001");
     let old = result.traits.clone(); // 模拟已有相同 traits
-    let post = post_process_inference(&result, &old, "user-0001");
+    let post = post_process_inference(&result, &old, "user-0001", &stats.categories);
     // 所有 trait 应被匹配（无 Add），且 Keep ≥ 旧 trait 数（因可能有多层同名 label）
     let add_count = post
         .diffs
@@ -287,13 +331,13 @@ fn compute_diff_matching_traits() {
 
 #[test]
 fn compute_diff_accent_deprecation() {
-    // 创建一个旧 accent trait，新推断中不包含
+    // 旧 accent 与新结果同层同分类（工作）→ 存在替代，标记废弃
     let now = ramaria_core::types::now_ms();
     let old_accent = PersonalityTrait {
         id: 99,
         persona_uid: "user-0001".into(),
         layer: TraitLayer::Accent,
-        trait_label: "过时标签".into(),
+        trait_label: "工作-过时标签".into(),
         meaning: "旧意义".into(),
         not_meaning: None,
         trigger: Some("旧条件".into()),
@@ -313,9 +357,73 @@ fn compute_diff_accent_deprecation() {
 
     let stats = make_test_stats();
     let result = mock_infer(&stats, "user-0001");
-    let post = post_process_inference(&result, &[old_accent], "user-0001");
-    // 旧 accent 应被标记废弃
+    let post = post_process_inference(&result, &[old_accent], "user-0001", &stats.categories);
     assert!(post.to_deprecate.contains(&99));
+}
+
+/// 同层同分类没有新替代：保持 Active，diffs 记 Keep。
+#[test]
+fn compute_diff_accent_without_replacement_stays_active() {
+    let stats = make_test_stats();
+    let old_accent = make_diff_trait(
+        99,
+        TraitLayer::Accent,
+        "工作-过时标签",
+        "旧意义",
+        TraitSource::Inferred,
+    );
+    let new_primary = make_diff_trait(
+        0,
+        TraitLayer::Primary,
+        "工作-积极稳定",
+        "新含义",
+        TraitSource::Inferred,
+    );
+
+    let post = compute_trait_diff(
+        &[new_primary],
+        &[old_accent],
+        "user-0001",
+        &stats.categories,
+    );
+
+    assert!(post.to_deprecate.is_empty(), "无同层替代时不废弃");
+    assert!(
+        post.diffs
+            .iter()
+            .any(|d| d.action == DiffAction::Keep && d.old_trait_id == Some(99)),
+        "无替代的旧 accent 应记 Keep"
+    );
+}
+
+/// 同层但跨分类没有新替代：不废弃。
+#[test]
+fn compute_diff_accent_cross_category_without_replacement_stays_active() {
+    let stats = make_test_stats();
+    let old_accent = make_diff_trait(
+        99,
+        TraitLayer::Accent,
+        "工作-过时标签",
+        "旧意义",
+        TraitSource::Inferred,
+    );
+    let new_accent = make_diff_trait(
+        0,
+        TraitLayer::Accent,
+        "社交-高分享",
+        "新含义",
+        TraitSource::Inferred,
+    );
+
+    let post = compute_trait_diff(&[new_accent], &[old_accent], "user-0001", &stats.categories);
+
+    assert!(post.to_deprecate.is_empty(), "跨分类替代不构成废弃依据");
+    assert!(
+        post.diffs
+            .iter()
+            .any(|d| d.action == DiffAction::Keep && d.old_trait_id == Some(99)),
+        "跨分类无替代的旧 accent 应记 Keep"
+    );
 }
 
 // ---- 后处理（Manual 豁免） ----
@@ -363,7 +471,8 @@ fn compute_diff_manual_trait_keeps_instead_of_update() {
         "对他人保持温柔与耐心",
         TraitSource::Inferred,
     );
-    let post = compute_trait_diff(&[new], &[old], "user-0001");
+    let stats = make_test_stats();
+    let post = compute_trait_diff(&[new], &[old], "user-0001", &stats.categories);
 
     assert!(post.to_update.is_empty(), "Manual 不应进入 to_update");
     assert!(post.to_add.is_empty(), "同 label 应被吸收，不重复新增");
@@ -386,7 +495,8 @@ fn compute_diff_manual_accent_not_deprecated() {
         "谈及昆虫兴致高昂",
         TraitSource::Manual,
     );
-    let post = compute_trait_diff(&[], &[old], "user-0001");
+    let stats = make_test_stats();
+    let post = compute_trait_diff(&[], &[old], "user-0001", &stats.categories);
 
     assert!(post.to_deprecate.is_empty(), "Manual accent 不应被废弃");
     assert!(
@@ -395,7 +505,7 @@ fn compute_diff_manual_accent_not_deprecated() {
     );
 }
 
-/// 混合场景回归锁定：Manual 记 Keep，未命中的 Inferred accent 照旧废弃。
+/// 混合场景回归锁定：Manual 记 Keep；同层同分类有替代的 Inferred accent 废弃。
 #[test]
 fn compute_diff_mixed_manual_keep_and_inferred_deprecate() {
     let manual = make_diff_trait(
@@ -408,7 +518,7 @@ fn compute_diff_mixed_manual_keep_and_inferred_deprecate() {
     let inferred_accent = make_diff_trait(
         12,
         TraitLayer::Accent,
-        "过时标签",
+        "工作-过时标签",
         "旧意义",
         TraitSource::Inferred,
     );
@@ -419,7 +529,20 @@ fn compute_diff_mixed_manual_keep_and_inferred_deprecate() {
         "新的含义",
         TraitSource::Inferred,
     );
-    let post = compute_trait_diff(&[new], &[manual, inferred_accent], "user-0001");
+    let new_accent = make_diff_trait(
+        0,
+        TraitLayer::Accent,
+        "工作-积极稳定",
+        "替代含义",
+        TraitSource::Inferred,
+    );
+    let stats = make_test_stats();
+    let post = compute_trait_diff(
+        &[new, new_accent],
+        &[manual, inferred_accent],
+        "user-0001",
+        &stats.categories,
+    );
 
     assert!(post.to_update.is_empty(), "Manual 不应进入 to_update");
     assert!(
@@ -438,4 +561,40 @@ fn compute_diff_mixed_manual_keep_and_inferred_deprecate() {
             .any(|d| d.action == DiffAction::Deprecate && d.old_trait_id == Some(12)),
         "diffs 应含 Inferred 的 Deprecate 条目"
     );
+}
+
+/// 同 label 同时存在生效与候选行：匹配吸收指向生效行，与输入顺序无关。
+#[test]
+fn compute_diff_prefers_active_row_for_duplicate_label() {
+    let mut candidate = make_diff_trait(
+        21,
+        TraitLayer::Base,
+        "温柔",
+        "旧含义",
+        TraitSource::Inferred,
+    );
+    candidate.status = TraitStatus::Candidate;
+    let active = make_diff_trait(
+        20,
+        TraitLayer::Base,
+        "温柔",
+        "旧含义",
+        TraitSource::Inferred,
+    );
+    let new = make_diff_trait(
+        0,
+        TraitLayer::Base,
+        "温柔",
+        "新的含义",
+        TraitSource::Inferred,
+    );
+    let stats = make_test_stats();
+
+    // 候选在前、生效在后：不能依赖 HashMap 覆盖顺序
+    let post = compute_trait_diff(&[new], &[candidate, active], "user-0001", &stats.categories);
+
+    assert_eq!(post.to_update.len(), 1, "同 label 只应产生一次更新");
+    assert_eq!(post.to_update[0].0, 20, "更新目标应为生效行");
+    assert!(post.to_add.is_empty(), "同 label 不应重复新增");
+    assert!(post.to_deprecate.is_empty(), "候选与生效行都不进入废弃");
 }

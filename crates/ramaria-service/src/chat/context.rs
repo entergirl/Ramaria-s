@@ -535,6 +535,7 @@ fn eval_observation(
         context_chars: text_chars(memory_context),
         injected_tokens: text_tokens(memory_context) + text_tokens(utt_context),
         utt_chars: text_chars(utt_context),
+        l3_traits: 0,
     }
 }
 

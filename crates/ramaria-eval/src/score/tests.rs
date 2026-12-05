@@ -136,6 +136,7 @@ fn observation(before: &[&str], after: &[&str], utt: &[&str]) -> EvalRecallObser
         context_chars: 20,
         injected_tokens: 8,
         utt_chars: 0,
+        l3_traits: 0,
     }
 }
 

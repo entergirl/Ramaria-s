@@ -42,6 +42,46 @@ fn insight_traits_disabled() {
     assert!(!result.contains("乐观"));
 }
 
+/// 画像层无 active 条目：整段省略，不出现画像标题，也不出现占位文案。
+#[test]
+fn insight_traits_empty_omits_section() {
+    let ctx = PromptContext {
+        persona: Some(make_test_persona()),
+        traits: Vec::new(),
+        ..Default::default()
+    };
+    let config = PromptConfig::default();
+    assert!(config.include_traits, "默认应开启画像注入");
+
+    let result = assemble_prompt(&ctx, &config);
+
+    assert!(
+        !result.contains("## 性格"),
+        "无标签时不应出现性格段: {result}"
+    );
+    assert!(!result.contains("性格画像"), "无标签时不应出现画像字样");
+    assert!(!result.contains("暂无"), "无标签时不应出现占位文案");
+}
+
+/// 单条 active 标签：画像段存在并带出该标签。
+#[test]
+fn insight_single_active_trait_renders_section() {
+    let ctx = PromptContext {
+        persona: Some(make_test_persona()),
+        traits: vec![make_test_trait(
+            "乐观",
+            TraitLayer::Base,
+            "总是看到积极的一面",
+        )],
+        ..Default::default()
+    };
+
+    let result = assemble_prompt(&ctx, &PromptConfig::default());
+
+    assert!(result.contains("## 性格"), "有 active 标签时应出现性格段");
+    assert!(result.contains("乐观"));
+}
+
 #[test]
 fn insight_with_facts() {
     let ctx = PromptContext {

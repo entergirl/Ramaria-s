@@ -11,8 +11,8 @@ use clap::Parser;
 use ramaria_core::traits::StoreInfrastructure;
 
 use crate::cli::{
-    BackendModeArg, Cli, Commands, CorpusCmd, EvalArgs, EvalCmd, ImportCmd, McpCmd, RuleCmd,
-    StyleCmd,
+    BackendModeArg, Cli, Commands, CorpusCmd, EvalArgs, EvalCmd, ImportCmd, McpCmd, PersonaCmd,
+    RuleCmd, StyleCmd,
 };
 
 /// 串行化 env 变量测试（多个 #[test] 并行时会互相干扰环境变量）。
@@ -374,6 +374,34 @@ fn style_update_persona_flag_parses() {
             assert_eq!(persona.as_deref(), Some("char-2766366159"));
         }
         _ => panic!("应解析为 Style::Update，实际解析为其他命令"),
+    }
+}
+
+/// `ramaria persona infer <uid> --all-events` 可解析并透传 uid 与模式。
+#[test]
+fn persona_infer_parses_all_events() {
+    let cli = Cli::try_parse_from(["ramaria", "persona", "infer", "rama-0001", "--all-events"])
+        .expect("persona infer 应可解析");
+    match cli.command {
+        Commands::Persona(PersonaCmd::Infer { uid, all_events }) => {
+            assert_eq!(uid, "rama-0001");
+            assert!(all_events, "--all-events 应透传为 true");
+        }
+        _ => panic!("应解析为 Persona::Infer，实际解析为其他命令"),
+    }
+}
+
+/// `ramaria persona infer <uid>` 缺省只读未吸收事件（--all-events 为 false）。
+#[test]
+fn persona_infer_defaults_to_unabsorbed() {
+    let cli = Cli::try_parse_from(["ramaria", "persona", "infer", "rama-0001"])
+        .expect("persona infer 应可解析");
+    match cli.command {
+        Commands::Persona(PersonaCmd::Infer { uid, all_events }) => {
+            assert_eq!(uid, "rama-0001");
+            assert!(!all_events, "缺省应为未吸收事件模式");
+        }
+        _ => panic!("应解析为 Persona::Infer，实际解析为其他命令"),
     }
 }
 

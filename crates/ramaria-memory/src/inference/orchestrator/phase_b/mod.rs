@@ -5,14 +5,17 @@
 //! - three_step: Step1 分类信号 / Step2 一致性 / Step3 合成结构化 traits。
 //! - parse: JSON 三步递进解析（直接解析 → 剥离 think 标签 → 正则提取），失败结构化报错。
 //! - convert: LLM confidence 优先，缺失时按统计指标动态计算。
+//! - admit: 分层准入后置校验（层级校准 / 同标签去重 / 数量上限）。
 //! - 降级由主编排决定：LLM 任一步骤失败回退 mock_infer（基于统计规则的推断）。
 //! - 本模块对外逐项 re-export 子模块项，公共 API 路径与原单文件模块一致。
 
+mod admit;
 mod convert;
 mod parse;
 mod run;
 mod three_step;
 
+pub use admit::{LayerAdmissionDiagnostics, LayerStat, PerLayerStats};
 pub use run::run_phase_b_inference;
 
 // 纯函数解析与转换在 crate 内仅由测试经 `phase_b::X` 调用；生产路径直接从子模块引用，

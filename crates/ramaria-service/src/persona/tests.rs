@@ -18,7 +18,7 @@ use crate::test_support::{
 use crate::types::{PersonaFileAction, PersonaUpdateRequest};
 use ramaria_core::config::RamariaConfig;
 use ramaria_core::traits::StoreCrud;
-use ramaria_core::types::{MemoryL1, Persona, PersonaKind};
+use ramaria_core::types::{MemoryEvent, MemoryL1, Persona, PersonaKind, now_ms};
 use ramaria_storage::SqliteStorage;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -678,6 +678,134 @@ async fn ensure_user_is_idempotent() {
         1,
         "重复调用不应新增记录"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =========================================================
+// 画像强制重跑
+// =========================================================
+
+/// 造一条可参与 Phase A 统计与 Phase B 推断的事件（指定吸收状态）。
+async fn seed_event(storage: &SqliteStorage, persona: &str, absorbed: i64, offset_min: i64) {
+    let start = now_ms() - 3_600_000 + offset_min * 60_000;
+    let mut event = MemoryEvent::new(
+        persona.to_string(),
+        format!("工作事件 {offset_min}"),
+        "用户最近工作压力很大".to_string(),
+        start,
+        start + 600_000,
+    );
+    event.confidence = 0.8;
+    event.valence = -0.4;
+    event.keywords = Some("工作,压力".to_string());
+    event.absorbed = absorbed;
+    storage.save_event(&event).await.expect("写入事件应成功");
+}
+
+/// 强制重跑：缺省只读未吸收事件，`--all-events` 读全部事件；
+/// 两种模式都写入画像且不改变已吸收事件的吸收状态。
+#[tokio::test]
+async fn persona_infer_reruns_from_events_without_changing_absorbed_state() {
+    let (engine, storage, dir) = engine_with_db("persona-infer-all-events").await;
+    seed_persona(&storage, "char-0001").await;
+    for idx in 0..3 {
+        seed_event(&storage, "char-0001", 1, idx).await;
+    }
+
+    let before = storage
+        .list_events_by_persona("char-0001", 0, 10)
+        .await
+        .expect("查询事件应成功");
+    assert_eq!(before.len(), 3);
+    assert!(
+        before.iter().all(|e| e.absorbed == 1),
+        "前置条件：事件均已吸收"
+    );
+
+    // 缺省模式：已吸收事件不参与推断，画像保持空白
+    let default_outcome = persona_infer(&engine, "char-0001", false)
+        .await
+        .expect("缺省模式应成功返回");
+    assert_eq!(default_outcome.events, 0, "缺省模式不读已吸收事件");
+    assert_eq!(default_outcome.active_traits, 0, "缺省模式不应写入画像");
+    assert_eq!(default_outcome.source, "None");
+
+    // 全部事件模式：已吸收事件参与推断并写入画像
+    let outcome = persona_infer(&engine, "char-0001", true)
+        .await
+        .expect("强制重跑应成功");
+    assert_eq!(outcome.events, 3, "全部事件模式应读入 3 条事件");
+    assert!(
+        outcome.saved + outcome.updated > 0,
+        "强制重跑应写入画像: saved={} updated={}",
+        outcome.saved,
+        outcome.updated
+    );
+    assert_ne!(outcome.source, "None", "应记录推断来源");
+    assert!(outcome.active_traits > 0, "重跑后应有活跃画像");
+    assert!(outcome.message.is_empty(), "正常完成不返回提示文案");
+
+    // 强制重跑不改变吸收状态
+    let after = storage
+        .list_events_by_persona("char-0001", 0, 10)
+        .await
+        .expect("查询事件应成功");
+    assert_eq!(after.len(), before.len(), "事件条数不得变化");
+    assert!(
+        after.iter().all(|e| e.absorbed == 1),
+        "强制重跑不得标记事件吸收"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 无任何事件：返回零值汇总与提示文案（不抛错）。
+#[tokio::test]
+async fn persona_infer_without_events_returns_zero_summary() {
+    let (engine, storage, dir) = engine_with_db("persona-infer-empty").await;
+    seed_persona(&storage, "char-0001").await;
+
+    let outcome = persona_infer(&engine, "char-0001", true)
+        .await
+        .expect("空事件应按零值返回");
+
+    assert_eq!(outcome.events, 0);
+    assert_eq!(outcome.saved, 0);
+    assert_eq!(outcome.updated, 0);
+    assert_eq!(outcome.deprecated, 0);
+    assert_eq!(outcome.source, "None");
+    assert_eq!(outcome.active_traits, 0);
+    assert_eq!(outcome.message, "该人格没有可用于推断的事件");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 缺省模式：未吸收事件参与推断，但流程结束不改变其吸收状态。
+#[tokio::test]
+async fn persona_infer_default_mode_keeps_unabsorbed_events() {
+    let (engine, storage, dir) = engine_with_db("persona-infer-unabsorbed").await;
+    seed_persona(&storage, "char-0001").await;
+    seed_event(&storage, "char-0001", 0, 0).await;
+
+    let outcome = persona_infer(&engine, "char-0001", false)
+        .await
+        .expect("缺省模式应成功返回");
+    assert_eq!(outcome.events, 1, "缺省模式应读入未吸收事件");
+    assert!(
+        outcome.saved + outcome.updated > 0,
+        "缺省模式应写入画像: saved={} updated={}",
+        outcome.saved,
+        outcome.updated
+    );
+    assert_ne!(outcome.source, "None", "应记录推断来源");
+
+    let after = storage
+        .list_events_by_persona("char-0001", 0, 10)
+        .await
+        .expect("查询事件应成功");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].absorbed, 0, "手动重跑不得把未吸收事件标记为已吸收");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

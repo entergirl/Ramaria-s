@@ -54,7 +54,8 @@ pub use inferrer::{
     post_process_inference,
 };
 pub use orchestrator::{
-    PhaseBResult, PhaseBSource, PhaseCResult, apply_layered_shrinkage,
+    LayerAdmissionDiagnostics, LayerStat, MIN_TRAIT_CONFIDENCE, PerLayerStats, PhaseBResult,
+    PhaseBSource, PhaseCResult, apply_confidence_floor, apply_layered_shrinkage,
     build_layer_hints_from_traits, generate_semantic_labels_for_clusters,
     persist_cluster_snapshots_with_semantic_labels, query_cross_version_matches,
     run_phase_b_inference, run_phase_c_update,
@@ -66,13 +67,15 @@ pub use shrink::{
 };
 pub use stats::{
     AdmissionTrack, CalibratedWeightConfig, CategoryStats, ClassifiedEvents, CrossCategoryMetrics,
-    EventEnrichment, MotiveStats, RepresentativeEvent, StatsConfig, StatsSummary,
-    TentativePromotionConfig, TentativePromotionResult, calibrate_salience, classify_event,
-    classify_events, compute_calibrated_weight, compute_calibrated_weights_batch,
-    compute_category_stats, compute_cross_category_metrics, compute_emotional_stability,
+    EventEnrichment, LayerAdmission, LayerCandidate, MotiveStats, RejectedCategory,
+    RepresentativeEvent, StatsConfig, StatsSummary, TentativePromotionConfig,
+    TentativePromotionResult, calibrate_salience, classify_event, classify_events,
+    compute_calibrated_weight, compute_calibrated_weights_batch, compute_category_stats,
+    compute_cross_category_metrics, compute_emotional_stability, compute_layer_admission,
     compute_motive_stats, compute_narrative_consistency, compute_share_kurtosis,
     compute_share_skewness, compute_simple_weight, compute_simple_weights_batch,
     extract_motive_tags, extract_primary_category, group_by_category, group_by_motive,
-    prefilter_events, promote_tentative_events, run_phase_a_stats, select_representative_events,
-    situation_multiplier, weighted_mean, weighted_ratio, weighted_variance,
+    match_category, prefilter_events, promote_tentative_events, run_phase_a_stats,
+    select_representative_events, situation_multiplier, weighted_mean, weighted_ratio,
+    weighted_variance,
 };

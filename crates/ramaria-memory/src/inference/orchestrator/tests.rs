@@ -18,7 +18,9 @@ use crate::inference::{
         InferredTrait, InferrerConfig, build_step1_prompt, build_step2_prompt, build_step3_prompt,
         mock_infer,
     },
-    stats::{CategoryStats, CrossCategoryMetrics, RepresentativeEvent, StatsSummary},
+    stats::{
+        CategoryStats, CrossCategoryMetrics, LayerAdmission, RepresentativeEvent, StatsSummary,
+    },
 };
 use ramaria_core::types::{PersonalityTrait, TraitLayer, TraitSource, TraitStatus, now_ms};
 
@@ -176,6 +178,31 @@ fn convert_inferred_to_personality_traits() {
 }
 
 #[test]
+fn convert_layer_name_is_case_insensitive() {
+    let stats = make_test_stats();
+    let inferred = ["Base", "PRIMARY", " Accent "]
+        .iter()
+        .map(|layer| InferredTrait {
+            layer: (*layer).into(),
+            trait_label: "测试".into(),
+            meaning: "测试含义".into(),
+            not_meaning: None,
+            trigger: None,
+            suppress: None,
+            related: None,
+            seq: 0,
+            confidence: None,
+        })
+        .collect::<Vec<_>>();
+
+    let traits = convert_to_personality_traits(&inferred, "user-0001", &stats);
+
+    assert_eq!(traits[0].layer, TraitLayer::Base);
+    assert_eq!(traits[1].layer, TraitLayer::Primary);
+    assert_eq!(traits[2].layer, TraitLayer::Accent);
+}
+
+#[test]
 fn convert_unknown_layer_defaults_to_accent() {
     let stats = make_test_stats();
     let inferred = vec![InferredTrait {
@@ -252,6 +279,7 @@ fn make_test_stats() -> StatsSummary {
             category: "工作".into(),
         }],
         motive_stats: Vec::new(),
+        layer_admission: LayerAdmission::default(),
     }
 }
 
@@ -272,6 +300,7 @@ fn phase_b_result_fields() {
         source: PhaseBSource::LlmInference,
         trait_ids: vec![1, 2, 3],
         traits: vec![],
+        layer_admission: LayerAdmissionDiagnostics::default(),
     };
     assert_eq!(result.traits_saved, 3);
     assert_eq!(result.traits_updated, 1);
@@ -289,6 +318,7 @@ fn phase_b_result_mock_fallback_source() {
         source: PhaseBSource::MockFallback,
         trait_ids: vec![1, 2],
         traits: vec![],
+        layer_admission: LayerAdmissionDiagnostics::default(),
     };
     assert_eq!(result.source, PhaseBSource::MockFallback);
 }
@@ -489,6 +519,7 @@ fn build_prompts_are_non_empty() {
         &result.category_signals,
         &stats.cross_category,
         &stats.categories,
+        &stats.layer_admission,
     );
     assert!(!p2.is_empty());
     assert!(p2.contains("base_candidates"));

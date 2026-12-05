@@ -6,6 +6,7 @@
 //! - CalibratedWeightConfig: 四因子校准权重链 w_i 各因子行为参数。
 //! - EventEnrichment: 校准权重计算的外部增强输入（主题复现/情绪强度/提及频率/来源数）。
 //! - CategoryStats / MotiveStats / RepresentativeEvent / StatsSummary / CrossCategoryMetrics: A3/E/A6/A7 输出载体。
+//! - StatsSummary.layer_admission: A3 之后的分层准入结果（见 layer 模块）。
 //! - AdmissionTrack / ClassifiedEvents: A1 三轨准入的类型与分类结果容器。
 //! - EventEnrichment::derive_batch 依赖分类归属提取，故引用 category 模块的 extract_primary_category。
 //!
@@ -13,6 +14,7 @@
 //! - 本文件为零 I/O、零异步的纯类型定义，输入由调用方传入，无隐私数据记录。
 
 use super::category::extract_primary_category;
+use super::layer::LayerAdmission;
 use ramaria_core::types::MemoryEvent;
 
 // =========================================================
@@ -350,6 +352,9 @@ pub struct StatsSummary {
     /// 按动机标签的二次分组统计（主分类关键词分组之下的二级聚合）。
     /// 若所有事件的 motives 均为 None 或为空，此字段为空。
     pub motive_stats: Vec<MotiveStats>,
+    /// 分层准入结果（base/primary/accent 允许分类与被拒分类）。
+    /// 分类为空时三层集合均为空。
+    pub layer_admission: LayerAdmission,
 }
 
 // =========================================================

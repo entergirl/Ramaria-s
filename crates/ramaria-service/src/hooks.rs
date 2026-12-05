@@ -318,8 +318,10 @@ mod tests {
         );
 
         // ③ L3 级联已触达并完成：trait 落库、事件被吸收
+        // 状态由置信度下限收敛决定（本夹具事件时刻过早，证据衰减后低于下限 → 候选），
+        // 此处只断言"推断结果已落库"。
         let traits = storage
-            .list_traits_by_persona("char-0001")
+            .list_traits_by_persona_all_statuses("char-0001")
             .await
             .expect("查询 trait 应成功");
         assert!(!traits.is_empty(), "L3 级联推断应产出 trait");

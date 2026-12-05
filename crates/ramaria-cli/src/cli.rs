@@ -656,6 +656,14 @@ pub(crate) enum PersonaCmd {
         #[arg(long)]
         with_examples: bool,
     },
+    /// 从既有事件强制重跑画像层（不重建消息 / L1 / L2，不标记事件已吸收）
+    Infer {
+        /// 目标人格 uid
+        uid: String,
+        /// 读取该人格全部事件（含已吸收）；缺省只读未吸收事件
+        #[arg(long)]
+        all_events: bool,
+    },
 }
 
 #[derive(Subcommand)]

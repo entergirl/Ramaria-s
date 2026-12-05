@@ -11,6 +11,8 @@ use ramaria_core::types::PersonalityTrait;
 use crate::inference::confidence::ConfidenceSummary;
 use crate::inference::drift::DriftSummary;
 
+use super::phase_b::LayerAdmissionDiagnostics;
+
 /// Phase B 推断结果。
 ///
 /// 职责:
@@ -30,6 +32,8 @@ pub struct PhaseBResult {
     pub trait_ids: Vec<i64>,
     /// 推断产出的 PersonalityTrait 列表（供 Phase C 使用）
     pub traits: Vec<PersonalityTrait>,
+    /// 分层准入诊断（各层候选/保留/丢弃/降级计数与丢弃标签）
+    pub layer_admission: LayerAdmissionDiagnostics,
 }
 
 /// Phase B 推断来源。

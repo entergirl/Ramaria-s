@@ -349,7 +349,8 @@ impl EvidenceDirection {
 /// 性格标签生命周期。
 ///
 /// 状态:
-/// - `Active`: 当前生效。
+/// - `Active`: 当前生效，参与注入与展示。
+/// - `Candidate`: 证据不足（置信度低于下限），不参与注入与展示；置信度回升后回到 `Active`。
 /// - `Deprecated`: 触发条件长期未满足（accent 30 天无事件自动标记）。
 /// - `Historical`: 旧版本（全量校准时覆盖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +358,7 @@ impl EvidenceDirection {
 #[non_exhaustive]
 pub enum TraitStatus {
     Active,
+    Candidate,
     Deprecated,
     Historical,
 }
@@ -365,6 +367,7 @@ impl TraitStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::Candidate => "candidate",
             Self::Deprecated => "deprecated",
             Self::Historical => "historical",
         }

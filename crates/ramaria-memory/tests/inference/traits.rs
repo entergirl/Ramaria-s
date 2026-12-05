@@ -7,6 +7,97 @@
 use super::*;
 
 // =========================================================
+// 置信度下限收敛
+// =========================================================
+
+/// 下限两侧的状态收敛：低于下限降为候选，回升到下限恢复生效，
+/// 已废弃条目不复活，Manual 锚点不受下限影响，置信度本身不被改写。
+#[tokio::test]
+async fn confidence_floor_converges_active_and_candidate() {
+    let storage = common::mem_storage().await;
+    let uid = common::create_persona(&storage, "char-floor", "收敛").await;
+
+    let mut low = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Base,
+        "低置信".into(),
+        "低于下限".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    low.confidence = ramaria_memory::MIN_TRAIT_CONFIDENCE - 0.001;
+
+    let mut recovered = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Primary,
+        "回升".into(),
+        "已达到下限".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    recovered.confidence = ramaria_memory::MIN_TRAIT_CONFIDENCE;
+    recovered.status = TraitStatus::Candidate;
+
+    let mut manual = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Accent,
+        "人工锚点".into(),
+        "手写条目".into(),
+        TraitSource::Manual,
+        0,
+    );
+    manual.confidence = 0.0;
+
+    let mut deprecated = PersonalityTrait::new(
+        uid.clone(),
+        TraitLayer::Accent,
+        "已废弃".into(),
+        "不再生效".into(),
+        TraitSource::Inferred,
+        1,
+    );
+    deprecated.confidence = 0.0;
+    deprecated.status = TraitStatus::Deprecated;
+
+    for row in [&low, &recovered, &manual, &deprecated] {
+        storage.save_trait(row).await.unwrap();
+    }
+
+    let (active, candidate) = apply_confidence_floor(&storage, &uid).await.unwrap();
+    assert_eq!(
+        (active, candidate),
+        (2, 1),
+        "生效 = 回升 + 人工锚点，候选 = 低置信；废弃条目不计入"
+    );
+
+    let all = storage
+        .list_traits_by_persona_all_statuses(&uid)
+        .await
+        .unwrap();
+    let status_of = |label: &str| {
+        all.iter()
+            .find(|t| t.trait_label == label)
+            .expect("条目应存在")
+            .status
+    };
+    assert_eq!(status_of("低置信"), TraitStatus::Candidate);
+    assert_eq!(status_of("回升"), TraitStatus::Active, "确认度够即回升");
+    assert_eq!(
+        status_of("人工锚点"),
+        TraitStatus::Active,
+        "Manual 不受下限影响"
+    );
+    assert_eq!(status_of("已废弃"), TraitStatus::Deprecated, "废弃态不改写");
+
+    let low_row = all.iter().find(|t| t.trait_label == "低置信").unwrap();
+    assert_eq!(
+        low_row.confidence,
+        ramaria_memory::MIN_TRAIT_CONFIDENCE - 0.001,
+        "收敛只改状态，不改置信度"
+    );
+}
+
+// =========================================================
 // System Prompt Block A 验证
 // =========================================================
 

@@ -2,8 +2,10 @@
 //!
 //! 设计特点:
 //! - 管理 L3 性格标签（三层模型：base/primary/accent）及其证据链
+//! - save_trait 按主键分流：id > 0 原地更新该行，id == 0 插入新行
 //! - 所有枚举解析失败时回退到合理默认值并记录 WARNING
 //! - list_traits_by_persona 仅返回 active 状态的标签（System Prompt 构建用）
+//! - list_traits_all_statuses_by_persona 返回全部状态（状态收敛与诊断用）
 
 use crate::repo::StorageResultExt;
 use crate::repo::parse_uuid_optional;
@@ -31,6 +33,7 @@ parse_enum_fallback!(
 parse_enum_fallback!(
     parse_trait_status, TraitStatus, TraitStatus::Active, "personality_traits", "status",
     "active"     => Active,
+    "candidate"  => Candidate,
     "deprecated" => Deprecated,
     "historical" => Historical,
 );
@@ -101,7 +104,48 @@ impl TraitRow {
     }
 }
 
+/// 保存性格标签：`id > 0` 原地更新该行，`id == 0` 插入新行。
+///
+/// 参数:
+/// - `pool`: 连接池。
+/// - `t`: 标签；`id > 0` 时按主键更新，`id == 0` 时主键由数据库分配。
+///
+/// 返回:
+/// - 行主键；更新时为传入的 `t.id`，插入时为数据库回填值。
+///
+/// 说明:
+/// - 更新不改写 `created_at`（保留首次落库时刻），其余业务字段整体覆盖。
 pub async fn save_trait(pool: &SqlitePool, t: &PersonalityTrait) -> RamariaResult<i64> {
+    if t.id > 0 {
+        sqlx::query(
+            "UPDATE personality_traits SET layer = ?, trait = ?, meaning = ?, not_meaning = ?,
+             trigger = ?, suppress = ?, related = ?, seq = ?, source = ?, ref_event_id = ?,
+             ref_l1_id = ?, confidence = ?, evidence = ?, consistency = ?, status = ?,
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(t.layer.as_str())
+        .bind(&t.trait_label)
+        .bind(&t.meaning)
+        .bind(&t.not_meaning)
+        .bind(&t.trigger)
+        .bind(&t.suppress)
+        .bind(&t.related)
+        .bind(t.seq)
+        .bind(t.source.as_str())
+        .bind(t.ref_event_id)
+        .bind(t.ref_l1_id.map(|u| u.to_string()))
+        .bind(t.confidence)
+        .bind(t.evidence)
+        .bind(t.consistency)
+        .bind(t.status.as_str())
+        .bind(t.updated_at)
+        .bind(t.id)
+        .execute(pool)
+        .await
+        .storage_err("更新性格标签失败")?;
+        return Ok(t.id);
+    }
+
     sqlx::query_scalar::<_, i64>(
         "INSERT INTO personality_traits (persona_uid, layer, trait, meaning, not_meaning,
          trigger, suppress, related, seq, source, ref_event_id, ref_l1_id,
@@ -142,6 +186,33 @@ pub async fn list_traits_by_persona(
          FROM personality_traits WHERE persona_uid = ? AND status = 'active' ORDER BY layer, seq"
     )    .bind(persona_uid).fetch_all(pool).await
         .storage_err("查询性格标签列表失败")?;
+    rows.into_iter()
+        .map(|r| r.into_trait())
+        .collect::<RamariaResult<Vec<_>>>()
+}
+
+/// 按 persona 列举全部状态的性格标签（含候选 / 废弃 / 历史）。
+///
+/// 参数:
+/// - `pool`: 连接池。
+/// - `persona_uid`: 目标人格。
+///
+/// 返回:
+/// - 该人格全部状态的标签，按 layer、seq 升序。
+pub async fn list_traits_all_statuses_by_persona(
+    pool: &SqlitePool,
+    persona_uid: &str,
+) -> RamariaResult<Vec<PersonalityTrait>> {
+    let rows = sqlx::query_as::<_, TraitRow>(
+        "SELECT id, persona_uid, layer, trait as trait_label, meaning, not_meaning, trigger, suppress,
+         related, seq, source, ref_event_id, ref_l1_id, confidence, evidence, consistency,
+         status, created_at, updated_at
+         FROM personality_traits WHERE persona_uid = ? ORDER BY layer, seq",
+    )
+    .bind(persona_uid)
+    .fetch_all(pool)
+    .await
+    .storage_err("查询性格标签列表失败")?;
     rows.into_iter()
         .map(|r| r.into_trait())
         .collect::<RamariaResult<Vec<_>>>()

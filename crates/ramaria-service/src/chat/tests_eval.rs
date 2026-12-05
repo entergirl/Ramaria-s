@@ -123,6 +123,10 @@ async fn memory_only_mask_observes_memory_layers_only() {
     );
     assert!(outcome.recall.context_chars > 0, "应产出记忆上下文");
     assert!(outcome.recall.injected_tokens > 0, "应记录注入 token 估算");
+    assert_eq!(
+        outcome.recall.l3_traits, 0,
+        "该人格无 active 标签时应记录画像层为空"
+    );
     assert!(
         outcome.recall.trace.budget.max_memories > 0,
         "轨迹应含条数预算"
@@ -239,7 +243,7 @@ async fn l3_mask_controls_trait_block() {
         .await
         .expect("写入性格标签应成功");
 
-    engine
+    let with_l3 = engine
         .chat_answer_eval(
             request("你好", "eval-l3-on"),
             EvalChatOptions {
@@ -252,13 +256,14 @@ async fn l3_mask_controls_trait_block() {
         )
         .await
         .expect("评测生成应成功");
+    assert_eq!(with_l3.recall.l3_traits, 1, "开启 L3 时应记录活跃标签数");
     let with_l3 = llm.last_request().expect("应记录 LLM 请求").system_prompt;
     assert!(
         with_l3.contains("只在被问起时才说的心事"),
         "开启 L3 时应注入性格标签"
     );
 
-    engine
+    let without_l3 = engine
         .chat_answer_eval(
             request("你好", "eval-l3-off"),
             EvalChatOptions {
@@ -271,6 +276,7 @@ async fn l3_mask_controls_trait_block() {
         )
         .await
         .expect("评测生成应成功");
+    assert_eq!(without_l3.recall.l3_traits, 0, "关闭 L3 时不应统计标签");
     let without_l3 = llm.last_request().expect("应记录 LLM 请求").system_prompt;
     assert!(
         !without_l3.contains("只在被问起时才说的心事"),

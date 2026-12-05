@@ -63,7 +63,8 @@ pub(in crate::inference::orchestrator) fn convert_to_personality_traits(
     inferred
         .iter()
         .map(|t| {
-            let layer = match t.layer.as_str() {
+            // 层名大小写不敏感：模型输出 `Base` / `BASE` / `base` 均按同一层处理
+            let layer = match t.layer.trim().to_ascii_lowercase().as_str() {
                 "base" => TraitLayer::Base,
                 "primary" => TraitLayer::Primary,
                 _ => TraitLayer::Accent,

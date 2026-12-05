@@ -145,7 +145,8 @@ pub struct EvalRecallItem {
 /// - `trace`: 召回各阶段轨迹（通道候选、融合、丢弃、预算、utt）；
 /// - `context_chars`: 记忆上下文文本字符数（未注入为 0）；
 /// - `injected_tokens`: 记忆上下文与原文片段的估算 token 之和（产品口径的 `estimate_tokens`）；
-/// - `utt_chars`: 原文片段字符数（未注入为 0）。
+/// - `utt_chars`: 原文片段字符数（未注入为 0）；
+/// - `l3_traits`: 画像层可注入的活跃标签数（0 = 画像层为空 / 掩码关闭 / 旧产物）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvalRecallObservation {
     pub items: Vec<EvalRecallItem>,
@@ -153,6 +154,8 @@ pub struct EvalRecallObservation {
     pub context_chars: usize,
     pub injected_tokens: usize,
     pub utt_chars: usize,
+    #[serde(default)]
+    pub l3_traits: usize,
 }
 
 /// 评测生成结果。

@@ -18,6 +18,7 @@ use super::config::{
     CategoryStats, CrossCategoryMetrics, EventEnrichment, StatsConfig, StatsSummary,
 };
 use super::cross::compute_cross_category_metrics;
+use super::layer::{LayerAdmission, compute_layer_admission};
 use super::representative::select_representative_events;
 use ramaria_core::types::MemoryEvent;
 
@@ -89,6 +90,7 @@ pub fn run_phase_a_stats(events: &[MemoryEvent], config: &StatsConfig) -> StatsS
             },
             representative_events: Vec::new(),
             motive_stats: Vec::new(),
+            layer_admission: LayerAdmission::default(),
         };
     }
 
@@ -117,6 +119,7 @@ pub fn run_phase_a_stats(events: &[MemoryEvent], config: &StatsConfig) -> StatsS
                 },
                 representative_events: Vec::new(),
                 motive_stats: Vec::new(),
+                layer_admission: LayerAdmission::default(),
             };
         }
 
@@ -163,6 +166,7 @@ pub fn run_phase_a_stats(events: &[MemoryEvent], config: &StatsConfig) -> StatsS
         let motive_stats =
             compute_motive_stats(&active, &enrichments, &config.calibrated_weight_config);
 
+        let layer_admission = compute_layer_admission(&categories);
         StatsSummary {
             total_events_in,
             total_events_filtered: active.len(),
@@ -174,6 +178,7 @@ pub fn run_phase_a_stats(events: &[MemoryEvent], config: &StatsConfig) -> StatsS
             cross_category,
             representative_events,
             motive_stats,
+            layer_admission,
         }
     } else {
         // ---- 兼容路径: 硬截断 + 简单权重 ----
@@ -199,6 +204,7 @@ pub fn run_phase_a_stats(events: &[MemoryEvent], config: &StatsConfig) -> StatsS
                 },
                 representative_events: Vec::new(),
                 motive_stats: Vec::new(),
+                layer_admission: LayerAdmission::default(),
             };
         }
 
@@ -221,6 +227,7 @@ pub fn run_phase_a_stats(events: &[MemoryEvent], config: &StatsConfig) -> StatsS
 
         let representative_events = select_representative_events(&filtered, &categories, config);
 
+        let layer_admission = compute_layer_admission(&categories);
         StatsSummary {
             total_events_in,
             total_events_filtered,
@@ -232,6 +239,7 @@ pub fn run_phase_a_stats(events: &[MemoryEvent], config: &StatsConfig) -> StatsS
             cross_category,
             representative_events,
             motive_stats: Vec::new(),
+            layer_admission,
         }
     }
 }

@@ -4,6 +4,7 @@
 //! - show: 从 DB 读取所有 persona，展示 uid/name/kind/config 摘要
 //! - reload: 扫描 personas/ 目录下 .toml 文件，创建或更新 DB 中的 persona 记录
 //! - export: 画像（含 Manual 部分）导出为预设超集 TOML；不含证据链与会话原文
+//! - infer: 从既有事件强制重跑画像层（全部 / 未吸收两档；不标记事件已吸收）
 //! - 人格文件（.toml）是定义的权威源，DB 的 personas.config 字段是运行时缓存
 //! - 用户用文本编辑器直接编辑 .toml 文件，reload 同步到 DB
 //! - 文件名 = persona UID（如 rama-0001.toml），kind 从 UID 前缀自动推断
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod export;
+mod infer;
 mod reload;
 mod render;
 
@@ -64,6 +66,7 @@ pub(crate) fn personas_dir() -> std::path::PathBuf {
 /// - AllowInference: 允许推断接管 Manual 画像（按 label 或全部）。
 /// - Prompt: 查看指定人格的 system prompt 渲染结果（静态段 / 全量两档）。
 /// - Export: 导出人格画像为预设超集 TOML（不含证据链与会话原文）。
+/// - Infer: 从既有事件强制重跑画像层（不重建 L1/L2、不标记事件已吸收）。
 #[derive(Debug, Clone)]
 pub enum PersonaCmd {
     /// 结构化列出所有人格（uid / 名称 / kind）
@@ -114,6 +117,13 @@ pub enum PersonaCmd {
         /// 含入对话示例（真实对话片段；默认不含）
         with_examples: bool,
     },
+    /// 从既有事件强制重跑画像层（不重建消息 / L1 / L2，不标记事件已吸收）
+    Infer {
+        /// 目标人格 uid
+        uid: String,
+        /// 读取该人格全部事件（含已吸收）；缺省只读未吸收事件
+        all_events: bool,
+    },
 }
 
 /// 运行 persona 子命令分发。
@@ -142,6 +152,7 @@ pub async fn run(engine: &Arc<Engine>, cmd: PersonaCmd, json: bool) -> anyhow::R
             out,
             with_examples,
         } => export::run(engine, uid, out, with_examples, json).await,
+        PersonaCmd::Infer { uid, all_events } => infer::run(engine, uid, all_events, json).await,
     }
 }
 

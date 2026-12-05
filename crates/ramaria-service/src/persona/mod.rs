@@ -13,6 +13,7 @@
 //! - `allow_inference`：允许推断接管（Manual → Inferred 的显式授权改写）；
 //! - `export`：预设导出（画像 → 预设超集 TOML；不含证据链与会话原文）；
 //! - `import`：预设导入（dry-run 预览 / 执行写入；可选拆解，失败降级不丢人格）；
+//! - `infer`：画像强制重跑（全部 / 未吸收事件；只跑 Phase A→B→C，不吸收事件）；
 //! - `load`：人格文件导入（目录扫描 / 单文件显式 uid；单文件失败转为结果条目）；
 //! - `prompt`：提示词预览（静态段 / 全量两档，与生成前置步骤同源）；
 //! - `regenerate`：人格 L1 重生成（离线重建路径，含连续失败早停）；
@@ -22,6 +23,7 @@
 mod allow_inference;
 mod export;
 mod import;
+mod infer;
 mod load;
 mod prompt;
 mod regenerate;
@@ -29,6 +31,7 @@ mod update;
 mod view;
 
 // 类型 re-export：`crate::persona::{PersonaLoadMode, PersonaRegenerateOutcome}` 为入口层既有调用路径
+pub use infer::{PersonaInferOutcome, persona_infer};
 pub use load::PersonaLoadMode;
 pub use regenerate::PersonaRegenerateOutcome;
 

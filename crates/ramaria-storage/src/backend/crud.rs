@@ -627,6 +627,12 @@ impl StoreCrud for SqliteStorage {
     ) -> RamariaResult<Vec<PersonalityTrait>> {
         repo::traits::list_traits_by_persona(&self.pool, persona_uid).await
     }
+    async fn list_traits_by_persona_all_statuses(
+        &self,
+        persona_uid: &str,
+    ) -> RamariaResult<Vec<PersonalityTrait>> {
+        repo::traits::list_traits_all_statuses_by_persona(&self.pool, persona_uid).await
+    }
     async fn get_trait(&self, id: i64) -> RamariaResult<Option<PersonalityTrait>> {
         repo::traits::get_by_id(&self.pool, id).await
     }

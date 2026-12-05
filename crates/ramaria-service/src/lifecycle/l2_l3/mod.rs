@@ -23,7 +23,7 @@ mod unbound;
 
 pub(crate) use all::check_all_personas;
 pub(crate) use l2::{check_l2_for_persona, check_l2_trigger};
-pub(crate) use l3::check_l3_trigger;
+pub(crate) use l3::{check_l3_trigger, run_l3_full, run_l3_inference_with_events};
 pub(crate) use schedule::spawn_scheduler;
 
 #[cfg(test)]

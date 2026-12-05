@@ -48,6 +48,123 @@ async fn personality_trait_crud() {
         .unwrap();
 }
 
+// =========================================================
+// 候选态往返与列表口径
+// =========================================================
+
+/// 带主键保存走原地更新：行数不变、业务字段整体覆盖、返回同一 id。
+#[tokio::test]
+async fn save_trait_with_existing_id_updates_in_place() {
+    let storage = setup().await;
+    let p = Persona::new(
+        "user-0001".into(),
+        "用户".into(),
+        PersonaKind::User,
+        1,
+        "local".into(),
+    );
+    storage.create_persona(&p).await.unwrap();
+
+    let mut pt = PersonalityTrait::new(
+        "user-0001".into(),
+        TraitLayer::Base,
+        "温和".into(),
+        "待人温和".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    pt.created_at = 1000;
+    pt.updated_at = 1000;
+    let pt_id = storage.save_trait(&pt).await.unwrap();
+
+    // 同 id 再存：改层 / 标签 / 含义 / 结构化字段 / 置信度 / 状态
+    let updated = PersonalityTrait {
+        id: pt_id,
+        layer: TraitLayer::Primary,
+        trait_label: "沉稳".into(),
+        meaning: "遇事先听后判断".into(),
+        not_meaning: Some("并非沉默寡言".into()),
+        trigger: Some("冲突场合".into()),
+        suppress: Some("熟悉的小圈子".into()),
+        related: Some("与温和互为因果".into()),
+        seq: 2,
+        source: TraitSource::Event,
+        confidence: 0.9,
+        evidence: 4.5,
+        consistency: 0.8,
+        status: TraitStatus::Candidate,
+        created_at: 9999,
+        updated_at: 2000,
+        ..pt.clone()
+    };
+    let returned = storage.save_trait(&updated).await.unwrap();
+    assert_eq!(returned, pt_id, "更新应返回传入的主键");
+
+    let all = storage
+        .list_traits_by_persona_all_statuses("user-0001")
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1, "同 id 保存不应新增行");
+    let row = &all[0];
+    assert_eq!(row.id, pt_id);
+    assert_eq!(row.layer, TraitLayer::Primary, "层应被覆盖");
+    assert_eq!(row.trait_label, "沉稳", "标签应被覆盖");
+    assert_eq!(row.meaning, "遇事先听后判断", "含义应被覆盖");
+    assert_eq!(row.not_meaning.as_deref(), Some("并非沉默寡言"));
+    assert_eq!(row.trigger.as_deref(), Some("冲突场合"));
+    assert_eq!(row.suppress.as_deref(), Some("熟悉的小圈子"));
+    assert_eq!(row.related.as_deref(), Some("与温和互为因果"));
+    assert_eq!(row.seq, 2);
+    assert_eq!(row.source, TraitSource::Event);
+    assert_eq!(row.confidence, 0.9);
+    assert_eq!(row.evidence, 4.5);
+    assert_eq!(row.consistency, 0.8);
+    assert_eq!(row.status, TraitStatus::Candidate, "状态应被覆盖");
+    assert_eq!(row.created_at, 1000, "创建时刻保持首次落库值");
+    assert_eq!(row.updated_at, 2000, "更新时间随本次保存前移");
+}
+
+/// 候选态往返：状态文本可解析回枚举，且不进入活跃列表（注入与展示的取值口径）。
+#[tokio::test]
+async fn candidate_trait_roundtrip_is_scoped_out_of_active_list() {
+    let storage = setup().await;
+    let p = Persona::new(
+        "user-0001".into(),
+        "用户".into(),
+        PersonaKind::User,
+        1,
+        "local".into(),
+    );
+    storage.create_persona(&p).await.unwrap();
+
+    let mut pt = PersonalityTrait::new(
+        "user-0001".into(),
+        TraitLayer::Base,
+        "温和".into(),
+        "待人温和".into(),
+        TraitSource::Inferred,
+        0,
+    );
+    pt.confidence = 0.01;
+    pt.status = TraitStatus::Candidate;
+    let pt_id = storage.save_trait(&pt).await.unwrap();
+
+    let active = storage.list_traits_by_persona("user-0001").await.unwrap();
+    assert!(active.is_empty(), "候选条目不进入活跃列表");
+
+    let all = storage
+        .list_traits_by_persona_all_statuses("user-0001")
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 1, "全状态列表应包含候选条目");
+    assert_eq!(all[0].id, pt_id);
+    assert_eq!(
+        all[0].status,
+        TraitStatus::Candidate,
+        "candidate 状态文本应解析回枚举"
+    );
+}
+
 #[tokio::test]
 async fn trait_evidence_crud() {
     let storage = setup().await;
