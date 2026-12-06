@@ -222,7 +222,9 @@ pub async fn count_keyword_facts(
     let has_persona = persona.is_some();
     let select = FACT_SELECT.replace("{p}", persona_filter(has_persona));
     let sql = format!("SELECT COUNT(*) AS cnt FROM ({select}) AS hits");
-    let mut count_query = sqlx::query_scalar::<_, i64>(&sql).bind(&pattern).bind(&pattern);
+    let mut count_query = sqlx::query_scalar::<_, i64>(&sql)
+        .bind(&pattern)
+        .bind(&pattern);
     if let Some(uid) = persona {
         count_query = count_query.bind(uid);
     }

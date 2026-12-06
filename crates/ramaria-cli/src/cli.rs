@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 mod eval;
 mod setup;
 
-pub(crate) use eval::{BackendModeArg, CorpusCmd, EvalArgs, EvalCmd};
+pub(crate) use eval::{BackendModeArg, BatchByArg, CorpusCmd, EvalArgs, EvalCmd};
 pub(crate) use setup::SetupArgs;
 
 // =========================================================
@@ -193,7 +193,7 @@ pub(crate) enum Commands {
     #[command(display_order = 50)]
     Status,
 
-    /// 评测（无参进入评测台，默认沙盒；run / corpus / baseline / score / report）[高级]
+    /// 评测（无参进入评测台；批量运行、基线、判分、报告、冻结、比较、规模测量与 L2 重放）[高级]
     #[command(display_order = 51)]
     Eval(EvalArgs),
 

@@ -36,6 +36,20 @@ impl std::fmt::Display for BackendModeArg {
     }
 }
 
+/// 重跑分批口径。
+///
+/// 字段约定:
+/// - `L1Count`: 按固定 L1 条数分批；
+/// - `Session`: 按会话分组逐组重放。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum BatchByArg {
+    /// 按固定 L1 条数分批
+    #[value(name = "l1-count")]
+    L1Count,
+    /// 按会话分组逐组重放
+    Session,
+}
+
 /// 评测子命令组（无子命令时进入评测台，默认沙盒）。
 #[derive(Args)]
 pub(crate) struct EvalArgs {
@@ -177,6 +191,64 @@ pub(crate) enum EvalCmd {
         /// 忽略预算差异，按档位与管线配对（调参预算轴用）
         #[arg(long)]
         ignore_budget: bool,
+    },
+
+    /// 对单个基线库做规模测量（输出 JSON 与 Markdown）
+    Scale {
+        /// 基线目录或库文件
+        #[arg(long)]
+        target: PathBuf,
+
+        /// 档位名（缺省取目录名 / 文件名去扩展名）
+        #[arg(long)]
+        label: Option<String>,
+
+        /// 冷跑次数（每次新建引擎后测首次召回）
+        #[arg(long, default_value_t = 3)]
+        cold_runs: u32,
+
+        /// 热跑与语料戳计时次数
+        #[arg(long, default_value_t = 20)]
+        warm_runs: u32,
+
+        /// 召回查询（可重复，缺省用三条通用中文查询）
+        #[arg(long = "query")]
+        query: Vec<String>,
+
+        /// 配置覆盖文件（替换目标目录的 config.toml）
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// 产物目录（缺省 .eval/scale/<label>）
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// 在基线副本上重置 L2 状态并重跑事件提取（输出 JSON 与 Markdown）
+    L2Rerun {
+        /// 基线目录或库文件
+        #[arg(long)]
+        target: PathBuf,
+
+        /// 配置覆盖文件（替换目标目录的 config.toml）
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// 目标人格 uid（缺省取库内第一个 persona）
+        #[arg(long)]
+        persona: Option<String>,
+
+        /// 分批口径（session 时忽略 --batch-size）
+        #[arg(long, value_enum, default_value_t = BatchByArg::L1Count)]
+        batch_by: BatchByArg,
+
+        /// 每批 L1 条数（0 表示一次全量重跑）
+        #[arg(long, default_value_t = 20)]
+        batch_size: u32,
+
+        /// 产物目录（缺省 .eval/runs/l2-rerun）
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 

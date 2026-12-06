@@ -74,3 +74,26 @@ async fn index_corpus_stamp_tracks_writes() {
     assert_eq!(stamp.utt_count, 0);
     assert_eq!(stamp.persona_count, 0);
 }
+
+/// 语料戳对会话级 L1 删除可见：删除后条数归零且与删除前不等。
+#[tokio::test]
+async fn index_corpus_stamp_tracks_session_l1_delete() {
+    let storage = setup().await;
+
+    let session = storage.create_session(None).await.unwrap();
+    let l1 = MemoryL1::new(session.id, "用户提到最近在准备考试".to_string(), None);
+    storage.save_memory_l1(&l1).await.unwrap();
+
+    let before = storage.index_corpus_stamp().await.unwrap().unwrap();
+    assert_eq!(before.l1_count, 1);
+
+    let removed = storage
+        .delete_memory_l1_by_session(session.id)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+
+    let after = storage.index_corpus_stamp().await.unwrap().unwrap();
+    assert_eq!(after.l1_count, 0);
+    assert_ne!(after, before, "删除必须体现在统计戳上");
+}

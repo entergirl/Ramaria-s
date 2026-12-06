@@ -11,8 +11,8 @@ use clap::Parser;
 use ramaria_core::traits::StoreInfrastructure;
 
 use crate::cli::{
-    BackendModeArg, Cli, Commands, CorpusCmd, EvalArgs, EvalCmd, ImportCmd, McpCmd, PersonaCmd,
-    RuleCmd, StyleCmd,
+    BackendModeArg, BatchByArg, Cli, Commands, CorpusCmd, EvalArgs, EvalCmd, ImportCmd, McpCmd,
+    PersonaCmd, RuleCmd, StyleCmd,
 };
 
 /// 串行化 env 变量测试（多个 #[test] 并行时会互相干扰环境变量）。
@@ -242,6 +242,98 @@ fn eval_subcommands_parse() {
             assert!(!ignore_budget);
         }
         _ => panic!("应解析为 Eval::Compare，实际解析为其他命令"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "ramaria",
+        "eval",
+        "scale",
+        "--target",
+        "baseline/u10-y1",
+        "--label",
+        "u10-y1",
+        "--cold-runs",
+        "2",
+        "--warm-runs",
+        "6",
+        "--query",
+        "甲",
+        "--query",
+        "乙",
+        "--config",
+        "override.toml",
+        "--output",
+        "out/scale",
+    ])
+    .expect("eval scale 应可解析");
+    match cli.command {
+        Commands::Eval(EvalArgs {
+            command:
+                Some(EvalCmd::Scale {
+                    target,
+                    label,
+                    cold_runs,
+                    warm_runs,
+                    query,
+                    config,
+                    output,
+                }),
+            ..
+        }) => {
+            assert_eq!(target, PathBuf::from("baseline/u10-y1"));
+            assert_eq!(label.as_deref(), Some("u10-y1"));
+            assert_eq!(cold_runs, 2);
+            assert_eq!(warm_runs, 6);
+            assert_eq!(query, vec!["甲".to_string(), "乙".to_string()]);
+            assert_eq!(config, Some(PathBuf::from("override.toml")));
+            assert_eq!(output, Some(PathBuf::from("out/scale")));
+        }
+        _ => panic!("应解析为 Eval::Scale，实际解析为其他命令"),
+    }
+}
+
+/// L2 重跑子命令可解析目标、配置覆盖、人格与输出目录。
+#[test]
+fn eval_l2_rerun_parses() {
+    let cli = Cli::try_parse_from([
+        "ramaria",
+        "eval",
+        "l2-rerun",
+        "--target",
+        "baseline/u1-y1",
+        "--config",
+        "override.toml",
+        "--persona",
+        "persona-1",
+        "--batch-by",
+        "session",
+        "--batch-size",
+        "20",
+        "--output",
+        "out/m4",
+    ])
+    .expect("eval l2-rerun 应可解析");
+    match cli.command {
+        Commands::Eval(EvalArgs {
+            command:
+                Some(EvalCmd::L2Rerun {
+                    target,
+                    config,
+                    persona,
+                    batch_by,
+                    batch_size,
+                    output,
+                }),
+            ..
+        }) => {
+            assert_eq!(target, PathBuf::from("baseline/u1-y1"));
+            assert_eq!(config, Some(PathBuf::from("override.toml")));
+            assert_eq!(persona.as_deref(), Some("persona-1"));
+            assert_eq!(batch_by, BatchByArg::Session);
+            assert_eq!(batch_size, 20);
+            assert_eq!(output, Some(PathBuf::from("out/m4")));
+        }
+        _ => panic!("应解析为 Eval::L2Rerun，实际解析为其他命令"),
     }
 }
 

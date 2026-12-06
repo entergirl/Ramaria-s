@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use ramaria_core::error::{RamariaError, RamariaResult};
 
 use crate::EvalContext;
+use crate::l2_rerun::BatchBy;
 use crate::run::Pipeline;
 
 /// 评测子命令。
@@ -93,6 +94,38 @@ pub enum EvalCommand {
         /// 忽略预算差异，按档位与管线配对（调参预算轴用）
         ignore_budget: bool,
     },
+    /// 对单个基线库做规模测量
+    Scale {
+        /// 基线目录或库文件
+        target: PathBuf,
+        /// 档位名（缺省取目录名 / 文件名去扩展名）
+        label: Option<String>,
+        /// 冷跑次数
+        cold_runs: u32,
+        /// 热跑与语料戳计时次数
+        warm_runs: u32,
+        /// 召回查询（可重复）
+        queries: Vec<String>,
+        /// 配置覆盖文件（替换目标目录配置）
+        config: Option<PathBuf>,
+        /// 产物目录（缺省 `.eval/scale/<label>`）
+        output: Option<PathBuf>,
+    },
+    /// 在基线副本上重置 L2 状态并重跑事件提取（取证）
+    L2Rerun {
+        /// 基线目录或库文件
+        target: PathBuf,
+        /// 配置覆盖文件（替换目标目录配置）
+        config: Option<PathBuf>,
+        /// 目标人格 uid（缺省取库内第一个 persona）
+        persona: Option<String>,
+        /// 分批口径（固定条数或按会话）
+        batch_by: BatchBy,
+        /// 每批 L1 条数（0 表示一次全量重跑）
+        batch_size: u32,
+        /// 产物目录（缺省 `.eval/runs/l2-rerun`）
+        output: Option<PathBuf>,
+    },
 }
 
 impl EvalCommand {
@@ -107,6 +140,8 @@ impl EvalCommand {
             Self::Oracle { .. } => "oracle",
             Self::Freeze { .. } => "freeze",
             Self::Compare { .. } => "compare",
+            Self::Scale { .. } => "scale",
+            Self::L2Rerun { .. } => "l2-rerun",
         }
     }
 }
@@ -126,6 +161,8 @@ impl EvalCommand {
 /// - `oracle`：以预置上下文复用被引用运行的矩阵跑一遍，摘要写标准输出；
 /// - `freeze`：从运行产物重算可答题集并落盘（或只核对既有文件），摘要写标准输出；
 /// - `compare`：对两次已判分运行做逐题配对比较，产物写输出目录（缺省左侧运行根下 `compare/`）；
+/// - `scale`：对单个基线库做规模测量，产物写输出目录（缺省 `.eval/scale/<label>`），摘要写标准输出；
+/// - `l2-rerun`：在基线副本上重置 L2 状态后重跑事件提取，产物写输出目录，摘要写标准输出；
 /// - 其余子命令：`Unsupported`（尚未实现）。
 pub async fn run(command: Option<EvalCommand>, context: EvalContext) -> RamariaResult<()> {
     match command {
@@ -242,6 +279,48 @@ pub async fn run(command: Option<EvalCommand>, context: EvalContext) -> RamariaR
                 },
             )?;
             print!("{}", outcome.render());
+            Ok(())
+        }
+        Some(EvalCommand::Scale {
+            target,
+            label,
+            cold_runs,
+            warm_runs,
+            queries,
+            config,
+            output,
+        }) => {
+            let report = crate::scale::run(crate::scale::ScaleOptions {
+                target,
+                label,
+                cold_runs,
+                warm_runs,
+                queries,
+                config,
+                output,
+            })
+            .await?;
+            println!("{}", report.summary());
+            Ok(())
+        }
+        Some(EvalCommand::L2Rerun {
+            target,
+            config,
+            persona,
+            batch_by,
+            batch_size,
+            output,
+        }) => {
+            let report = crate::l2_rerun::run(crate::l2_rerun::L2RerunOptions {
+                target,
+                config,
+                persona,
+                batch_by,
+                batch_size,
+                output,
+            })
+            .await?;
+            println!("{}", report.summary());
             Ok(())
         }
     }
@@ -389,6 +468,29 @@ mod tests {
                     ignore_budget: false,
                 },
                 "compare",
+            ),
+            (
+                EvalCommand::Scale {
+                    target: PathBuf::from("baseline"),
+                    label: None,
+                    cold_runs: 3,
+                    warm_runs: 20,
+                    queries: Vec::new(),
+                    config: None,
+                    output: None,
+                },
+                "scale",
+            ),
+            (
+                EvalCommand::L2Rerun {
+                    target: PathBuf::from("baseline"),
+                    config: None,
+                    persona: None,
+                    batch_by: BatchBy::L1Count,
+                    batch_size: 20,
+                    output: None,
+                },
+                "l2-rerun",
             ),
         ];
         for (command, expected) in cases {

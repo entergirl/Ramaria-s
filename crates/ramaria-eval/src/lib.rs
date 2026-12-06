@@ -15,11 +15,13 @@ pub mod baseline;
 pub mod command;
 pub mod compare;
 pub mod corpus;
+pub mod l2_rerun;
 pub mod measure;
 pub mod oracle;
 pub mod report;
 pub mod run;
 pub mod sandbox;
+pub mod scale;
 pub mod score;
 pub mod stats;
 pub mod tui;
@@ -28,6 +30,7 @@ pub use assembly::{EVAL_CONFIG_FILE, EVAL_DB_FILE, open_engine, write_config_sna
 pub use baseline::{ArtifactBackfill, ArtifactBackfillReport, BaselineArtifact, BaselineReport};
 pub use command::{EvalCommand, run};
 pub use compare::{CompareOptions, CompareOutcome};
+pub use l2_rerun::{BatchBy, DEFAULT_L2_RERUN_OUTPUT, L2RerunOptions, L2RerunReport};
 pub use report::{ReportArtifact, ReportOptions, ReportOutcome};
 pub use run::{
     BaselineTier, Condition, Pipeline, RunItem, RunItemRecord, RunMatrix, RunReport, RunState,
@@ -37,6 +40,7 @@ pub use sandbox::{
     SandboxBackendChoice, SandboxBackendMode, SandboxInput, SandboxModelKind, SandboxOptions,
     SandboxReport, StageKind, StageReport, StageStatus, run_line_mode,
 };
+pub use scale::{DEFAULT_COLD_RUNS, DEFAULT_QUERIES, DEFAULT_WARM_RUNS, ScaleOptions, ScaleReport};
 pub use score::{
     ConditionScore, ConditionUsage, ConditionUsageEntry, JudgeSource, JudgeStatus, RubricSummary,
     ScoreOptions, ScoreReport, ScoredItem, TemplateHash, UsageReport, UsageSummary,

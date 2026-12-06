@@ -19,6 +19,7 @@ ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -26,11 +27,11 @@ uuid.workspace = true
 
 [dev-dependencies]
 ramaria-testkit = { path = "../ramaria-testkit" }
-sqlx.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
