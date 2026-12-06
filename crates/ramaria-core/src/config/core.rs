@@ -14,8 +14,8 @@ use super::{
     CacheConfig, ChannelConfig, DecayConfig, EmbeddingConfig, EventExtractionConfig,
     ExamplesConfig, FeedbackConfig, IndexConfig, InferenceConfig, InjectionBudgetConfig,
     InjectionGate, KnowledgeConfig, L1Config, LayerDedupConfig, LoggingConfig, McpConfig,
-    MiscConfig, PathConfig, ProactiveConfig, RetrievalConfig, SessionConfig, StyleConfig,
-    ThresholdConfig, UttConfig, VisionConfig,
+    MiscConfig, PathConfig, PersonalityConfig, ProactiveConfig, RetrievalConfig, SessionConfig,
+    StyleConfig, ThresholdConfig, UttConfig, VisionConfig,
 };
 
 // =========================================================
@@ -126,6 +126,10 @@ pub struct RamariaConfig {
     #[serde(default)]
     pub style: StyleConfig,
 
+    /// L3 画像注入配置（`[personality]`，性格标签是否进入对话提示词）。
+    #[serde(default)]
+    pub personality: PersonalityConfig,
+
     /// 弱反馈环配置（`[feedback]`，自我修正闭环 H2）。
     #[serde(default)]
     pub feedback: FeedbackConfig,
@@ -223,6 +227,7 @@ impl Default for RamariaConfig {
             knowledge: KnowledgeConfig::default(),
             embedding: EmbeddingConfig::default(),
             style: StyleConfig::default(),
+            personality: PersonalityConfig::default(),
             feedback: FeedbackConfig::default(),
             injection: InjectionGate::default(),
             injection_budget: InjectionBudgetConfig::default(),

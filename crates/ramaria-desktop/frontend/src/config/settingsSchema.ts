@@ -56,4 +56,6 @@ export const INTERNAL_KEYS = [
   'paths.vector_index_dir',
   // 衰减总开关只用于评测对照与长程探针，产品固定启用，不在设置页暴露。
   'decay.enabled',
+  // L3 画像注入默认关闭，保留手动开启；不设界面开关，经配置文件开启。
+  'personality.inject_enabled',
 ] as const

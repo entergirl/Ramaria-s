@@ -216,7 +216,10 @@ mod tests {
     use ramaria_core::traits::StoreCrud;
     use ramaria_core::types::ProfileField;
 
-    /// L2 事件提取的规范回复（工作 / 加班主题；置信度与陈述方式满足知识抽取常规轨道）。
+    /// L2 候选枚举的规范回复（单簇两条 L1，来源序号为 1-based）。
+    const L2_CANDIDATE_JSON: &str = r#"{"candidates": [{"title": "频繁加班", "summary": "用户最近工作压力很大，经常加班到深夜", "source_l1_indexes": [1, 2], "confidence": 0.9}]}"#;
+
+    /// L2 字段展开的规范回复（工作 / 加班主题；置信度与陈述方式满足知识抽取常规轨道）。
     const L2_EVENT_JSON: &str = r#"{"events": [{"title": "频繁加班", "summary": "用户最近工作压力很大，经常加班到深夜", "keywords": "工作,加班", "confidence": 0.9}]}"#;
 
     /// L3 推断 Step1 回复（分类信号 JSON 对象）。
@@ -254,8 +257,9 @@ mod tests {
     ///
     /// 脚本化 LLM 的调用序列:
     /// 1. L1 摘要（封存生成）；
-    /// 2. L2 事件提取（单簇）；
-    /// 3~5. L3 三步推断（Step1 / Step2 / Step3）。
+    /// 2. L2 候选枚举（单簇）；
+    /// 3. L2 字段展开（单簇）；
+    /// 4~6. L3 三步推断（Step1 / Step2 / Step3）。
     #[tokio::test]
     async fn full_chain_triggers_l2_and_cascades_l3_and_extracts_facts() {
         let mut config = RamariaConfig::default();
@@ -267,6 +271,7 @@ mod tests {
 
         let llm = Arc::new(ScriptedLlm::replies(&[
             L1_JSON_REPLY,
+            L2_CANDIDATE_JSON,
             L2_EVENT_JSON,
             L3_STEP1_JSON,
             L3_STEP2_JSON,
@@ -334,7 +339,7 @@ mod tests {
             "L3 完成后事件应被标记吸收"
         );
 
-        // ④ LLM 调用序列：1 次 L1 摘要 + 1 次 L2 提取 + 3 次 L3 三步推断
+        // ④ LLM 调用序列：1 次 L1 摘要 + 1 次候选枚举 + 1 次字段展开 + 3 次 L3 三步推断
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -344,7 +349,7 @@ mod tests {
     /// 对照点:
     /// - 封存目标 persona：L1 被吸收、事件落库；
     /// - 旁证 persona（同样达标但未被封存）：未吸收 L1 保持原状（不触达）；
-    /// - 无 L3 级联：事件保持未吸收，LLM 调用恰为 2 次（L1 摘要 + 单簇提取）。
+    /// - 无 L3 级联：事件保持未吸收，LLM 调用恰为 3 次（L1 摘要 + 候选枚举 + 字段展开）。
     #[tokio::test]
     async fn default_chain_l2_hook_is_single_persona() {
         let mut config = RamariaConfig::default();
@@ -352,7 +357,11 @@ mod tests {
         // 测试不等待簇间节流（生产默认 800ms）
         config.thresholds.cluster_delay_ms = 0;
 
-        let llm = Arc::new(ScriptedLlm::replies(&[L1_JSON_REPLY, L2_EVENT_JSON]));
+        let llm = Arc::new(ScriptedLlm::replies(&[
+            L1_JSON_REPLY,
+            L2_CANDIDATE_JSON,
+            L2_EVENT_JSON,
+        ]));
         let (engine, storage, dir) =
             engine_with_shared_scripted_llm("hooks-default-chain", Arc::clone(&llm), config, None)
                 .await;
@@ -430,8 +439,8 @@ mod tests {
             "轻量链不级联 L3，事件应保持未吸收"
         );
 
-        // LLM 调用恰好 2 次：L1 摘要 + 单簇提取
-        assert_eq!(llm.call_count(), 2, "轻量链不应发起 L3 推断等额外 LLM 调用");
+        // LLM 调用恰好 3 次：L1 摘要 + 候选枚举 + 字段展开
+        assert_eq!(llm.call_count(), 3, "轻量链不应发起 L3 推断等额外 LLM 调用");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -137,7 +137,12 @@ pub(crate) async fn preview(
                     window_days: config.proactive.recent_state_window_days,
                 },
                 proactive: None,
-                material: MaterialLoadMask::default(),
+                // 全量预览与产品对话路径同口径：L3 画像注入由配置开关控制
+                material: MaterialLoadMask {
+                    facts: true,
+                    traits: config.personality.inject_enabled,
+                    plain_fallback: config.personality.inject_enabled,
+                },
                 memory_units: &memory_units,
             };
             // 预览无后端请求上下文，不施加窗口份额约束（沿用配置值）

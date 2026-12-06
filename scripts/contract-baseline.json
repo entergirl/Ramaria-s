@@ -135,7 +135,7 @@
     "model-download-progress"
   ],
   "migration_files": [
-    "20261029_v3.1_schema.sql"
+    "20261206_v3.2_schema.sql"
   ],
   "views": [
     "chat",

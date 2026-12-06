@@ -1,6 +1,6 @@
 # Ramaria cargo-deny 配置
 #
-# 当前无 CI 消费（License Check job 已移除），保留待恢复。
+# 由 CI 的 Dependency Check job 执行全量检查（advisories / licenses / bans / sources）。
 #
 # 策略：
 #   - 允许 MIT / Apache-2.0 / BSD / ISC / Unicode 等宽松许可证
@@ -12,17 +12,54 @@
 # 安全公告 (advisories)
 # ──────────────────────────────────────────
 [advisories]
-# 忽略特定公告（按需添加，需注明原因）
+# 忽略特定公告：每条必须写明“为什么本版本不修”，升级路径统一登记 3.3 遗留项。
 ignore = [
-    # 示例：若某 crate 存在已知但本项目不受影响的漏洞
-    # "RUSTSEC-2024-XXXX",
+    # ── 需大版本升级，本版不修 ──
+    # bundled SQLite 需“本地不可信方的 -wal 与主库页大小不一致且被本进程打开”才触发；
+    # 库文件由本机用户产生，桌面单用户场景不接收外部库文件。修复需 libsqlite3-sys 0.39 / sqlx 0.9。
+    "RUSTSEC-2026-0459",  # libsqlite3-sys CVE-2026-119375
+    # MCP SDK 精确锁定 3.4.0；本 crate 仅启用 stdio 传输（server/macros/transport-io），
+    # 不使用 OAuth 客户端与 Streamable HTTP 传输，公告所述路径不可达。修复需 >=3.9.0。
+    "RUSTSEC-2026-0457",  # rmcp OAuth 客户端 SSRF
+    "RUSTSEC-2026-0461",  # rmcp Streamable HTTP 服务端 schema 缓存无上限
+    "RUSTSEC-2026-0462",  # rmcp Streamable HTTP 客户端响应体无上限
+    # zip 2.x 仅用于诊断包导出（ZipWriter 写出，不解析外来压缩包）；
+    # zip 7.x 由 candle 读取本机准备的模型权重文件，不是运行时接收的不可信归档。
+    # 修复需 zip 9 大版本（API 破坏），并等待 candle 放开依赖上限。
+    "RUSTSEC-2026-0367",  # zip 提取保留 SUID/SGID 位
+    "RUSTSEC-2026-0368",  # zip 符号链接目标越出目标目录
+    "RUSTSEC-2026-0369",  # zip 经符号链接套用 Unix 权限
+    "RUSTSEC-2026-0429",  # zip 超大符号链接声明导致进程中止
+    "RUSTSEC-2026-0545",  # zip AES 条目未校验认证码
+    "RUSTSEC-2026-0546",  # zip 绝对/链式符号链接写出目标目录
+    "RUSTSEC-2026-0547",  # zip 遗留解码器按声明大小预分配
+    "RUSTSEC-2026-0548",  # zip 本地头文件名与中央目录不一致
+
+    # ── 未维护：无安全升级（公告本身即 unmaintained） ──
+    # 直接依赖，仅做时间戳格式化与解析。
+    "RUSTSEC-2026-0543",  # chrono
+    # candle → gemm 的构建期宏展开。
+    "RUSTSEC-2024-0436",  # paste
+    # glib-macros 的构建期宏，来自 Linux 桌面壳（gtk/tray-icon）。
+    "RUSTSEC-2024-0370",  # proc-macro-error
+    # Tauri 配置校验（urlpattern）传递依赖，随 Tauri 上游淘汰。
+    "RUSTSEC-2025-0075",  # unic-char-range
+    "RUSTSEC-2025-0080",  # unic-common
+    "RUSTSEC-2025-0081",  # unic-char-property
+    "RUSTSEC-2025-0098",  # unic-ucd-version
+    "RUSTSEC-2025-0100",  # unic-ucd-ident
+    # notify-rust → tauri-plugin-notification 的 Linux 通知后端；Windows 发行不编译。
+    "RUSTSEC-2026-0370",  # zvariant
+    "RUSTSEC-2026-0371",  # zbus_names
+    "RUSTSEC-2026-0372",  # zvariant_derive
 ]
-# 不认为未维护自身就是漏洞（很多小 crate 功能完整无需更新）
-unmaintained = "warn"
+# 不认为未维护自身就是漏洞（很多小 crate 功能完整无需更新）：
+# 仅扫描传递依赖产生提示，不阻塞；all/workspace/transitive/none 可选
+unmaintained = "transitive"
 # 不阻塞 yanked crate（如果当前版本无已知漏洞）
 yanked = "warn"
-# 漏洞严重度最低阈值（None = 全部报告）
-severity-threshold = "medium"
+# 走 git 命令拉取公告库：内置 git 实现在部分代理 / 证书环境下握手失败
+git-fetch-with-cli = true
 
 # ──────────────────────────────────────────
 # 许可证检查 (licenses)
@@ -37,32 +74,15 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Zlib",
     "BSL-1.0",       # Boost Software License
     "CC0-1.0",       # 公共领域
-    "OpenSSL",
     "MPL-2.0",       # Mozilla Public License (弱 copyleft，文件级，可接受)
 ]
-# 明确拒绝的许可证
-deny = [
-    "GPL-2.0",
-    "GPL-3.0",
-    "AGPL-3.0",
-    "LGPL-2.0",
-    "LGPL-3.0",
-]
-# 对 copyleft 许可证设为拒绝
-copyleft = "deny"
-# 未在 allow/deny 列表中的许可证：警告但不阻塞
-unknown = "warn"
+# 未在 allow 列表中的许可证一律报错：allow 即白名单，GPL / AGPL / LGPL
+# 等 copyleft 与其它未列出的许可证天然被拒绝（新 schema 不再单独配置 deny/copyleft）
 # 默认许可证（对无 LICENSE 文件的 crate 的假设）
 confidence-threshold = 0.8
-
-# 例外：特定 crate 的许可证覆盖
-[[licenses.exceptions]]
-name = "ring"           # ring 使用 ISC + OpenSSL 双许可，cargo-deny 可能误判
-allow = ["ISC", "OpenSSL"]
 
 # ──────────────────────────────────────────
 # 依赖来源 (sources)
@@ -82,8 +102,10 @@ allow-git = []
 [bans]
 # 禁止重复依赖（同一 crate 的多个版本）
 multiple-versions = "warn"
-# 通配符版本依赖（如 "*"）
-wildcards = "deny"
+# 通配符版本依赖
+# workspace 内部 path 依赖（如 path = "../ramaria-core"）不带 version，属既定写法；
+# 外部依赖由 Cargo.lock 锁定，故仅告警不阻塞。
+wildcards = "warn"
 # 高亮显示（仅日志输出，不拒绝）
 highlight = "all"
 # 允许特定 crate 有多个版本
@@ -97,5 +119,3 @@ name = "syn"                # proc-macro 生态常有多版本
 name = "hashbrown"
 [[bans.skip]]
 name = "getrandom"
-[[bans.skip]]
-name = "libc"

@@ -1,6 +1,6 @@
 -- Ramaria schema 快照（自动生成，请勿手改）
 -- 生成命令: python scripts/check_schema.py --update
--- migration: 20261029_v3.1_schema.sql
+-- migration: 20261206_v3.2_schema.sql
 -- 统计: 表 30 / 列 272 / 显式索引 47 / 外键 29 / schema_version=5
 
 -- table: backend_config

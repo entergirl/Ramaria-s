@@ -54,7 +54,9 @@ async fn step_recall_emits_l1_excerpt_when_gate_open() {
     seed_persona(&storage, DEFAULT_PERSONA_UID).await;
     seed_range_l1(&storage).await;
 
-    let config = engine.config();
+    // 区间片段默认上限 0（关闭），本用例显式开启以验证片段路径
+    let mut config = (*engine.config()).clone();
+    config.utt.excerpt_max_chars = 400;
     let (_, _, _, _, units) = step_recall(
         &engine,
         storage.as_ref(),
@@ -142,7 +144,9 @@ async fn step_recall_skips_excerpt_for_persona_outside_whitelist() {
     seed_persona_kind(&storage, DEFAULT_PERSONA_UID, PersonaKind::Rama).await;
     seed_range_l1(&storage).await;
 
-    let config = engine.config();
+    // 区间片段默认上限 0（关闭），本用例显式开启以验证片段路径
+    let mut config = (*engine.config()).clone();
+    config.utt.excerpt_max_chars = 400;
     let (_, _, _, _, units) = step_recall(
         &engine,
         storage.as_ref(),
@@ -323,7 +327,9 @@ async fn step_recall_emits_l2_excerpt_from_event_source() {
     seed_persona(&storage, DEFAULT_PERSONA_UID).await;
     let (event_id, _) = seed_event_with_source(&storage, "露营", "无关摘要").await;
 
-    let config = engine.config();
+    // 区间片段默认上限 0（关闭），本用例显式开启以验证片段路径
+    let mut config = (*engine.config()).clone();
+    config.utt.excerpt_max_chars = 400;
     let (_, _, _, _, units) = step_recall(
         &engine,
         storage.as_ref(),
@@ -369,7 +375,9 @@ async fn step_recall_dedupes_l1_and_l2_excerpt_by_interval() {
     // L1 摘要同样命中查询，使 L1 片段与 L2 溯源片段指向同一消息区间。
     seed_event_with_source(&storage, "露营", "用户聊了露营计划").await;
 
-    let config = engine.config();
+    // 区间片段默认上限 0（关闭），本用例显式开启以验证片段路径
+    let mut config = (*engine.config()).clone();
+    config.utt.excerpt_max_chars = 400;
     let (_, _, _, _, units) = step_recall(
         &engine,
         storage.as_ref(),
@@ -428,7 +436,9 @@ async fn step_recall_skips_l2_excerpt_for_persona_outside_whitelist() {
     seed_persona_kind(&storage, DEFAULT_PERSONA_UID, PersonaKind::Rama).await;
     seed_event_with_source(&storage, "露营", "无关摘要").await;
 
-    let config = engine.config();
+    // 区间片段默认上限 0（关闭），本用例显式开启以验证片段路径
+    let mut config = (*engine.config()).clone();
+    config.utt.excerpt_max_chars = 400;
     let (_, _, _, _, units) = step_recall(
         &engine,
         storage.as_ref(),

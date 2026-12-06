@@ -20,7 +20,7 @@ use super::{WORK_CONFIG_FILE, WORK_DB_FILE, WORK_SOURCE_FILE};
 
 /// 当前迁移文件的编译期字节（校验和按这份内容计算）。
 const MIGRATION_SQL: &[u8] =
-    include_bytes!("../../../ramaria-storage/migrations/20261029_v3.1_schema.sql");
+    include_bytes!("../../../ramaria-storage/migrations/20261206_v3.2_schema.sql");
 
 /// 工作库的取得方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

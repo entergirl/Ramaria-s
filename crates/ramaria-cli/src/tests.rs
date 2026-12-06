@@ -14,44 +14,135 @@ use crate::cli::{
     BackendModeArg, BatchByArg, Cli, Commands, CorpusCmd, EvalArgs, EvalCmd, ImportCmd, McpCmd,
     PersonaCmd, RuleCmd, StyleCmd,
 };
+use crate::paths::resolve_db_path;
 
 /// 串行化 env 变量测试（多个 #[test] 并行时会互相干扰环境变量）。
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 解析 `ramaria <args>` 并返回 db 路径（仅解析，不执行命令）。
+/// 数据库路径解析涉及的三个环境变量（用例间统一清理与恢复）。
+const DB_ENV_KEYS: [&str; 3] = ["RAMARIA_DB_PATH", "RAMARIA_DATA_DIR", "APPDATA"];
+
+/// env 测试守卫：持有 `ENV_LOCK`，进入时清空三个变量，离开时恢复原值。
+struct DbEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl DbEnvGuard {
+    /// 获取串行锁并清空数据库路径相关环境变量。
+    fn acquire() -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = DB_ENV_KEYS
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        for key in DB_ENV_KEYS {
+            // safety: edition 2024 下 set_var/remove_var 为 unsafe；本守卫持锁串行，无并发读写
+            unsafe { std::env::remove_var(key) };
+        }
+        Self { _lock: lock, saved }
+    }
+
+    /// 设置环境变量（仅在持有守卫时调用）。
+    fn set(&self, key: &str, value: &str) {
+        // safety: 同 acquire
+        unsafe { std::env::set_var(key, value) };
+    }
+
+    /// 删除环境变量（仅在持有守卫时调用）。
+    fn remove(&self, key: &str) {
+        // safety: 同 acquire
+        unsafe { std::env::remove_var(key) };
+    }
+}
+
+impl Drop for DbEnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            // safety: 同 acquire（`_lock` 字段最后释放，恢复期间仍串行）
+            match value {
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+    }
+}
+
+/// 解析 `ramaria <args>` 并按解析链得到 db 路径（仅解析，不执行命令）。
 fn parse_db(args: &[&str]) -> PathBuf {
-    Cli::try_parse_from(args).unwrap().db
+    let cli = Cli::try_parse_from(args).unwrap();
+    resolve_db_path(cli.db.as_deref()).unwrap()
 }
 
-/// RAMARIA_DB_PATH 生效：无 `--db` 时使用环境变量。
+/// `--db` 优先于 `RAMARIA_DB_PATH` 与 `RAMARIA_DATA_DIR`。
 #[test]
-fn db_path_uses_env_when_no_flag() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // safety: edition 2024 下 set_var 为 unsafe；测试内串行使用，无并发读
-    unsafe { std::env::set_var("RAMARIA_DB_PATH", "env-data/ramaria.db") };
-    let db = parse_db(&["ramaria", "status"]);
-    unsafe { std::env::remove_var("RAMARIA_DB_PATH") };
-    assert_eq!(db, PathBuf::from("env-data/ramaria.db"));
-}
-
-/// `--db` 优先于环境变量（优先级：--db > env > 默认）。
-#[test]
-fn db_path_flag_overrides_env() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // safety: 同 db_path_uses_env_when_no_flag
-    unsafe { std::env::set_var("RAMARIA_DB_PATH", "env-data/ramaria.db") };
+fn db_path_flag_overrides_env_and_data_dir() {
+    let env = DbEnvGuard::acquire();
+    env.set("RAMARIA_DB_PATH", "env-data/ramaria.db");
+    env.set("RAMARIA_DATA_DIR", "env-root");
+    env.set("APPDATA", "C:/appdata-root");
     let db = parse_db(&["ramaria", "--db", "flag-data/custom.db", "status"]);
-    unsafe { std::env::remove_var("RAMARIA_DB_PATH") };
     assert_eq!(db, PathBuf::from("flag-data/custom.db"));
 }
 
-/// 无 env 且无 `--db` 时使用默认路径。
+/// 无 `--db` 时 `RAMARIA_DB_PATH` 生效，且相对路径原样保留。
 #[test]
-fn db_path_defaults_when_nothing_set() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { std::env::remove_var("RAMARIA_DB_PATH") };
+fn db_path_uses_env_when_no_flag() {
+    let env = DbEnvGuard::acquire();
+    env.set("RAMARIA_DB_PATH", "env-data/ramaria.db");
+    env.set("RAMARIA_DATA_DIR", "env-root");
     let db = parse_db(&["ramaria", "status"]);
-    assert_eq!(db, PathBuf::from("data/ramaria.db"));
+    assert_eq!(db, PathBuf::from("env-data/ramaria.db"));
+}
+
+/// 无 `--db` 与 `RAMARIA_DB_PATH` 时使用 `RAMARIA_DATA_DIR` 下的 ramaria.db。
+#[test]
+fn db_path_uses_data_dir_when_db_env_absent() {
+    let env = DbEnvGuard::acquire();
+    env.set("RAMARIA_DATA_DIR", "env-root");
+    env.set("APPDATA", "C:/appdata-root");
+    let db = parse_db(&["ramaria", "status"]);
+    assert_eq!(db, PathBuf::from("env-root").join("ramaria.db"));
+}
+
+/// 前三者都未设置时使用 `%APPDATA%\Ramaria\data\ramaria.db`。
+#[test]
+fn db_path_uses_appdata_when_no_overrides() {
+    let env = DbEnvGuard::acquire();
+    let appdata = std::env::temp_dir().join("ramaria-cli-appdata-chain");
+    env.set("APPDATA", &appdata.to_string_lossy());
+    let db = parse_db(&["ramaria", "status"]);
+    assert_eq!(db, appdata.join("Ramaria").join("data").join("ramaria.db"));
+}
+
+/// 默认不读工作目录的 `data/ramaria.db`：结果必须是 APPDATA 链下的绝对路径。
+#[test]
+fn db_path_never_defaults_to_working_dir() {
+    let env = DbEnvGuard::acquire();
+    let appdata = std::env::temp_dir().join("ramaria-cli-appdata-abs");
+    env.set("APPDATA", &appdata.to_string_lossy());
+    let db = parse_db(&["ramaria", "status"]);
+    assert_ne!(
+        db,
+        PathBuf::from("data/ramaria.db"),
+        "不得回退到工作目录默认库"
+    );
+    assert!(db.is_absolute(), "APPDATA 链应给出绝对路径: {db:?}");
+    assert!(db.starts_with(&appdata), "结果应位于 APPDATA 下: {db:?}");
+}
+
+/// `APPDATA` 缺失且无其它来源时返回可读错误（提示 --db 或 RAMARIA_DATA_DIR）。
+#[test]
+fn db_path_errors_when_appdata_missing() {
+    let env = DbEnvGuard::acquire();
+    env.remove("APPDATA");
+    let err = resolve_db_path(None).expect_err("解析链耗尽应报错");
+    let message = err.to_string();
+    assert!(message.contains("--db"), "错误应提示 --db: {message}");
+    assert!(
+        message.contains("RAMARIA_DATA_DIR"),
+        "错误应提示 RAMARIA_DATA_DIR: {message}"
+    );
 }
 
 /// `ramaria eval` 无参进入沙盒分支，各子命令可解析并映射到对应变体。
@@ -375,14 +466,15 @@ fn eval_backend_options_parse() {
 #[test]
 fn mcp_serve_parses() {
     let cli = Cli::try_parse_from(["ramaria", "mcp", "serve"]).expect("mcp serve 应可解析");
+    assert!(cli.db.is_none(), "未给 --db 时留待解析链填充");
     assert!(
         matches!(cli.command, Commands::Mcp(McpCmd::Serve)),
         "应解析为 Mcp::Serve"
     );
-    // --db 全局参数生效（MCP 宿主按此路径装配服务层引擎）
+    // --db 全局参数生效（MCP 宿主按解析后的路径装配服务层引擎）
     let cli = Cli::try_parse_from(["ramaria", "--db", "d/x.db", "mcp", "serve"])
         .expect("带 --db 的 mcp serve 应可解析");
-    assert_eq!(cli.db, PathBuf::from("d/x.db"));
+    assert_eq!(cli.db.as_deref(), Some(std::path::Path::new("d/x.db")));
 }
 
 /// `ramaria import continue` 可解析：多导出根、开关、上限与缺省值。

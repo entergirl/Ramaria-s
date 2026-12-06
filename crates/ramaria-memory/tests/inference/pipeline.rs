@@ -174,18 +174,33 @@ async fn full_pipeline_respects_calibrated_weights_in_output() {
     assert!(result.is_ok());
     let pb = result.unwrap();
 
-    // 验证 tentative 路径：确认动机维度 accent trait 被生成
+    // 验证 tentative 路径：确认动机维度标签被生成。
+    // 该夹具 primary 为空，结构保底按 D-V32-029 第 6 条从 accent 置信度最高者补位，
+    // 因此最终层为 primary；候选态（置信度下限收敛后）仍可经全状态查询读到。
     let traits = storage
-        .list_traits_by_persona("persona-m4-cw")
+        .list_traits_by_persona_all_statuses("persona-m4-cw")
         .await
         .unwrap();
-    let accent_traits: Vec<_> = traits
+    let motive = traits
         .iter()
-        .filter(|t| t.layer == TraitLayer::Accent)
-        .collect();
+        .find(|t| t.trait_label == "动机-地位维护-驱动")
+        .unwrap_or_else(|| panic!("校准权重路径应产出动机维度标签: {traits:#?}"));
+    assert_eq!(
+        motive.layer,
+        TraitLayer::Primary,
+        "primary 为空时动机标签应被结构保底从 accent 补位: {motive:?}"
+    );
     assert!(
-        !accent_traits.is_empty(),
-        "校准权重路径下应有 accent trait，tentative events + motives 应产生点缀层"
+        matches!(motive.status, TraitStatus::Active | TraitStatus::Candidate),
+        "候选态表示置信度低于下限、暂不注入，但仍应保留可读: {motive:?}"
+    );
+    assert!(
+        pb.layer_admission
+            .promoted
+            .iter()
+            .any(|(label, _)| label == "动机-地位维护-驱动"),
+        "结构保底诊断应记录补位标签: {:?}",
+        pb.layer_admission.promoted
     );
 
     // 执行 Phase C

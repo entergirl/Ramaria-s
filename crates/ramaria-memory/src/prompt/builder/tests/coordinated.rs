@@ -89,7 +89,7 @@ fn render_prompt_parts_joins_identically_to_assemble() {
 fn coordinated_disabled_matches_plain_assemble() {
     let ctx = behavior_hit_ctx();
     let config = PromptConfig::default();
-    // 显式关闭：与普通装配逐字段等价（默认已启用统一注入池）
+    // 显式关闭：与普通装配逐字段等价（默认已关闭统一注入池）
     let budget = ramaria_core::config::InjectionBudgetConfig {
         enabled: false,
         ..Default::default()
@@ -149,8 +149,11 @@ fn coordinated_drops_low_priority_layer_blocks() {
 fn coordinated_pool_capped_by_window_share() {
     let ctx = behavior_hit_ctx();
     let config = PromptConfig::default();
-    let mut budget = ramaria_core::config::InjectionBudgetConfig::default();
-    assert!(budget.enabled, "默认启用统一注入池");
+    // 用例显式开启池（产品默认关闭），验证窗口份额上限
+    let mut budget = ramaria_core::config::InjectionBudgetConfig {
+        enabled: true,
+        ..Default::default()
+    };
     budget.max_injection_tokens = budget.effective_max_injection_tokens(4096);
     assert_eq!(budget.max_injection_tokens, 1638, "4096 × 2 / 5");
 

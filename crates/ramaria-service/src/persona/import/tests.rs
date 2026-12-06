@@ -1071,13 +1071,11 @@ content = "插画师"
 async fn imported_persona_enters_chat_prompt() {
     const REPLY: &str = "嗯，我在。";
     let llm = Arc::new(MockLlm::with_reply(REPLY));
-    let (engine, _storage, dir) = engine_with_shared_llm(
-        "preset-import-e2e",
-        Arc::clone(&llm),
-        RamariaConfig::default(),
-        None,
-    )
-    .await;
+    // L3 画像注入默认关闭；本用例验证导入的 trait 能进入提示词，显式开启
+    let mut config = RamariaConfig::default();
+    config.personality.inject_enabled = true;
+    let (engine, _storage, dir) =
+        engine_with_shared_llm("preset-import-e2e", Arc::clone(&llm), config, None).await;
     let (path, preset_dir) = write_preset(
         "preset-files-e2e",
         "observer.toml",

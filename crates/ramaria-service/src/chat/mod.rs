@@ -61,3 +61,6 @@ mod tests_thinking;
 
 #[cfg(test)]
 mod tests_recall;
+
+#[cfg(test)]
+mod tests_personality;

@@ -23,9 +23,11 @@ use std::sync::Arc;
 
 use crate::cli::{Cli, Commands, McpCmd};
 use crate::dispatch::dispatch;
+use crate::paths::resolve_db_path;
 
 mod cli;
 mod dispatch;
+mod paths;
 
 // =========================================================
 // 主入口
@@ -61,10 +63,17 @@ async fn main() {
         }
     }
 
+    // 数据库路径在分流前解析：eval / mcp / 引擎初始化共用同一结果。
+    // 解析失败走统一错误出口（json 信封 + 约定退出码）。
+    let db = match resolve_db_path(cli.db.as_deref()) {
+        Ok(db) => db,
+        Err(e) => exit_with_error(&e, json_mode),
+    };
+
     // 评测命令：不经引擎初始化（评测只写评测根下的库与产物，不创建用户库与配置）。
     // 无参进入沙盒界面的分支由评测层决定表现形式；子命令在接入前返回 unsupported。
     if let Commands::Eval(args) = &cli.command {
-        let context = match dispatch::eval_context(args, cli.db.clone()) {
+        let context = match dispatch::eval_context(args, Some(db.clone())) {
             Ok(context) => context,
             Err(e) => exit_with_error(&anyhow::Error::from(e), json_mode),
         };
@@ -79,7 +88,7 @@ async fn main() {
     // stdio 协议期间 stdout 只允许协议消息，故本分支不输出任何数据。
     if let Commands::Mcp(sub) = &cli.command {
         let result = match sub {
-            McpCmd::Serve => commands::mcp::serve(cli.db.clone()).await,
+            McpCmd::Serve => commands::mcp::serve(db.clone()).await,
         };
         if let Err(e) = result {
             exit_with_error(&e, json_mode);
@@ -88,13 +97,13 @@ async fn main() {
     }
 
     // 初始化服务层引擎（后端不可用视为 exit code 3）
-    let engine = match init_app(cli.db.clone()).await {
+    let engine = match init_app(db.clone()).await {
         Ok(engine) => engine,
         Err(e) => exit_with_error(&e, json_mode),
     };
 
     // 调度命令
-    let result = dispatch(&engine, cli).await;
+    let result = dispatch(&engine, cli, db).await;
 
     if let Err(e) = result {
         exit_with_error(&e, json_mode);

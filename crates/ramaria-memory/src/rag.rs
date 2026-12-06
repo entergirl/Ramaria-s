@@ -65,7 +65,8 @@ impl RagConfig {
     /// 说明:
     /// - 映射 `rag_*` 系列字段；`persona_aware` 未暴露为配置键，恒为默认开启
     ///   （与上一版本 `RagConfig::default()` 行为一致）。
-    /// - 默认配置下与 `RagConfig::default()` 完全一致（行为等价）。
+    /// - 除 `max_memories`（默认档取 3.2 检索基线 20）外，默认配置与
+    ///   `RagConfig::default()` 逐字段一致。
     ///
     /// 参数:
     /// - `core`: ramaria-core 的摘要路检索配置。

@@ -6,6 +6,7 @@
 //! - 全局 `--json` / `--yes` 经此透传到命令模块，交互式与批量行为一致
 //! - 参数校验类错误以 `RamariaError::Validation` 返回，由入口统一映射退出码
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ramaria_cli::commands;
@@ -24,7 +25,11 @@ pub(crate) use eval::{eval_command, eval_context};
 // 命令调度
 // =========================================================
 
-pub(crate) async fn dispatch(engine: &Arc<Engine>, cli: Cli) -> anyhow::Result<()> {
+pub(crate) async fn dispatch(
+    engine: &Arc<Engine>,
+    cli: Cli,
+    db_path: PathBuf,
+) -> anyhow::Result<()> {
     match cli.command {
         Commands::Setup(args) => {
             let options = commands::setup::SetupOptions {
@@ -380,7 +385,7 @@ pub(crate) async fn dispatch(engine: &Arc<Engine>, cli: Cli) -> anyhow::Result<(
         }
         Commands::Status => {
             let args = commands::status::StatusArgs {
-                db_path: cli.db,
+                db_path,
                 json: cli.json,
             };
             commands::status::run(engine, args).await?;

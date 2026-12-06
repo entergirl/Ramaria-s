@@ -31,17 +31,12 @@ pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Commands,
 
-    /// 数据库文件路径（默认: ./data/ramaria.db，可通过 RAMARIA_DB_PATH 环境变量覆盖）
+    /// 数据库文件路径
     ///
-    /// 优先级: `--db` 命令行参数 > `RAMARIA_DB_PATH` 环境变量 > 默认路径
-    /// （clap 原生保证：显式参数 > env > default_value）。
-    #[arg(
-        long,
-        global = true,
-        env = "RAMARIA_DB_PATH",
-        default_value = "data/ramaria.db"
-    )]
-    pub(crate) db: PathBuf,
+    /// 解析顺序: `--db` > `RAMARIA_DB_PATH` > `RAMARIA_DATA_DIR` 下的 `ramaria.db`
+    /// > `%APPDATA%\Ramaria\data\ramaria.db`；不再默认读取工作目录的 `data/ramaria.db`。
+    #[arg(long, global = true)]
+    pub(crate) db: Option<PathBuf>,
 
     /// 自动确认所有确认点（隐私/删除/导入等）；非 TTY 且无 --yes 时不挂起、直接失败并提示
     #[arg(long, global = true)]

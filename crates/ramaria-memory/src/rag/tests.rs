@@ -10,7 +10,8 @@ use super::*;
 use crate::bm25::DocId;
 use ramaria_core::types::EvidenceNote;
 
-/// 默认 core 检索配置组装后的 RagConfig 与 `RagConfig::default()` 一致（行为等价）。
+/// 默认 core 检索配置的 rag 格式化参数与 `RagConfig::default()` 一致；
+/// `max_memories` 取 3.2 检索基线 20（显式非 0 值）。
 #[test]
 fn from_retrieval_config_default_equals_rag_default() {
     let mapped = RagConfig::from_retrieval_config(&RetrievalConfig::default());
@@ -19,7 +20,7 @@ fn from_retrieval_config_default_equals_rag_default() {
     assert_eq!(mapped.share_threshold_user, base.share_threshold_user);
     assert_eq!(mapped.share_threshold_char, base.share_threshold_char);
     assert_eq!(mapped.share_threshold_rama, base.share_threshold_rama);
-    assert_eq!(mapped.max_memories, base.max_memories);
+    assert_eq!(mapped.max_memories, 20, "3.2 检索基线默认 20");
     assert_eq!(mapped.max_summary_chars, base.max_summary_chars);
     assert_eq!(mapped.include_graph_entities, base.include_graph_entities);
 }

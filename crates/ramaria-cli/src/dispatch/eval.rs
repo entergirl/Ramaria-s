@@ -137,12 +137,15 @@ pub(crate) fn eval_command(args: &EvalArgs) -> Option<EvalCommand> {
 ///
 /// 参数:
 /// - `args`: clap 解析出的评测参数组；
-/// - `user_db`: 用户库路径，供继承来源读取后端配置。
+/// - `user_db`: 用户库路径（解析链已确定，供继承来源读取后端配置）。
 ///
 /// 返回:
 /// - 无子命令时返回本次沙盒的后端来源选择；
 /// - 子命令带后端参数、或继承来源带独立配置参数时返回 `Validation`。
-pub(crate) fn eval_context(args: &EvalArgs, user_db: PathBuf) -> RamariaResult<EvalContext> {
+pub(crate) fn eval_context(
+    args: &EvalArgs,
+    user_db: Option<PathBuf>,
+) -> RamariaResult<EvalContext> {
     let has_independent =
         args.base_url.is_some() || args.model.is_some() || args.embedding_path.is_some();
 
@@ -153,7 +156,7 @@ pub(crate) fn eval_context(args: &EvalArgs, user_db: PathBuf) -> RamariaResult<E
             ));
         }
         return Ok(EvalContext {
-            user_db: Some(user_db),
+            user_db,
             backend: SandboxBackendChoice::Inherit,
         });
     }
@@ -181,10 +184,7 @@ pub(crate) fn eval_context(args: &EvalArgs, user_db: PathBuf) -> RamariaResult<E
         }
     };
 
-    Ok(EvalContext {
-        user_db: Some(user_db),
-        backend,
-    })
+    Ok(EvalContext { user_db, backend })
 }
 
 #[cfg(test)]
@@ -205,7 +205,7 @@ mod tests {
     /// 无参数时继承当前配置，并带上用户库路径。
     #[test]
     fn eval_context_defaults_to_inherit() {
-        let context = eval_context(&args(None), PathBuf::from("u.db")).expect("应构造成功");
+        let context = eval_context(&args(None), Some(PathBuf::from("u.db"))).expect("应构造成功");
         assert_eq!(context.user_db, Some(PathBuf::from("u.db")));
         assert_eq!(context.backend, SandboxBackendChoice::Inherit);
     }
@@ -215,7 +215,7 @@ mod tests {
     fn eval_context_maps_local_without_address_or_model() {
         let mut eval = args(None);
         eval.backend = BackendModeArg::Local;
-        let context = eval_context(&eval, PathBuf::from("u.db")).expect("应构造成功");
+        let context = eval_context(&eval, Some(PathBuf::from("u.db"))).expect("应构造成功");
         assert_eq!(
             context.backend,
             SandboxBackendChoice::Independent {
@@ -235,7 +235,7 @@ mod tests {
         eval.base_url = Some("https://cloud.example/v1".to_string());
         eval.model = Some("model-a".to_string());
         eval.embedding_path = Some(PathBuf::from("models/bge"));
-        let context = eval_context(&eval, PathBuf::from("u.db")).expect("应构造成功");
+        let context = eval_context(&eval, Some(PathBuf::from("u.db"))).expect("应构造成功");
         assert_eq!(
             context.backend,
             SandboxBackendChoice::Independent {
@@ -338,7 +338,7 @@ mod tests {
     fn eval_context_rejects_independent_options_in_inherit_mode() {
         let mut eval = args(None);
         eval.model = Some("model-a".to_string());
-        let error = eval_context(&eval, PathBuf::from("u.db")).expect_err("应拒绝");
+        let error = eval_context(&eval, Some(PathBuf::from("u.db"))).expect_err("应拒绝");
         assert!(matches!(&error, RamariaError::Validation { .. }));
     }
 
@@ -350,7 +350,7 @@ mod tests {
             no_judge: false,
         }));
         eval.backend = BackendModeArg::Cloud;
-        let error = eval_context(&eval, PathBuf::from("u.db")).expect_err("应拒绝");
+        let error = eval_context(&eval, Some(PathBuf::from("u.db"))).expect_err("应拒绝");
         assert!(matches!(&error, RamariaError::Validation { .. }));
     }
 }

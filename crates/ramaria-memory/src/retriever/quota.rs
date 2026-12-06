@@ -142,8 +142,17 @@ mod tests {
     /// 键值为 0：按预算与均长估算（ceil 后落在区间内）。
     #[test]
     fn zero_keys_estimate_from_budget_and_average() {
-        let retrieval = RetrievalConfig::default();
-        let utt = UttConfig::default();
+        // 显式 0 表示自动估算（默认值为 3.2 基线 20）
+        let retrieval = RetrievalConfig {
+            l1_retrieve_top_k: 0,
+            l2_retrieve_top_k: 0,
+            rag_max_memories: 0,
+            ..Default::default()
+        };
+        let utt = UttConfig {
+            retrieve_top_k: 0,
+            ..Default::default()
+        };
         let (resolved, resolved_utt) = resolve_recall_quotas(
             &retrieval,
             &utt,
@@ -186,12 +195,18 @@ mod tests {
     /// 无统计：回退历史值（L1 4 / L2 2 / UTT 3），rag 取和值下限 4→6。
     #[test]
     fn missing_stats_fall_back_to_historical_values() {
-        let (resolved, resolved_utt) = resolve_recall_quotas(
-            &RetrievalConfig::default(),
-            &UttConfig::default(),
-            &CandidateStats::default(),
-            1600,
-        );
+        let retrieval = RetrievalConfig {
+            l1_retrieve_top_k: 0,
+            l2_retrieve_top_k: 0,
+            rag_max_memories: 0,
+            ..Default::default()
+        };
+        let utt = UttConfig {
+            retrieve_top_k: 0,
+            ..Default::default()
+        };
+        let (resolved, resolved_utt) =
+            resolve_recall_quotas(&retrieval, &utt, &CandidateStats::default(), 1600);
         assert_eq!(resolved.l1_retrieve_top_k, 4);
         assert_eq!(resolved.l2_retrieve_top_k, 2);
         assert_eq!(resolved.rag_max_memories, 6);
@@ -201,8 +216,14 @@ mod tests {
     /// 均长为 0（空摘要）按无统计处理，不产生除零。
     #[test]
     fn zero_average_falls_back() {
+        let retrieval = RetrievalConfig {
+            l1_retrieve_top_k: 0,
+            l2_retrieve_top_k: 0,
+            rag_max_memories: 0,
+            ..Default::default()
+        };
         let (resolved, _) = resolve_recall_quotas(
-            &RetrievalConfig::default(),
+            &retrieval,
             &UttConfig::default(),
             &stats(Some(0.0), Some(0.0), Some(0.0)),
             1600,
@@ -214,9 +235,20 @@ mod tests {
     /// 上下界钳制：极小预算取下限，极大预算取上限。
     #[test]
     fn estimates_are_clamped_to_bounds() {
+        // 显式 0 表示自动估算（默认值为 3.2 基线 20）
+        let retrieval = RetrievalConfig {
+            l1_retrieve_top_k: 0,
+            l2_retrieve_top_k: 0,
+            rag_max_memories: 0,
+            ..Default::default()
+        };
+        let utt = UttConfig {
+            retrieve_top_k: 0,
+            ..Default::default()
+        };
         let low = resolve_recall_quotas(
-            &RetrievalConfig::default(),
-            &UttConfig::default(),
+            &retrieval,
+            &utt,
             &stats(Some(1000.0), Some(1000.0), Some(1000.0)),
             10,
         )
@@ -226,8 +258,8 @@ mod tests {
         assert_eq!(low.rag_max_memories, 8);
 
         let high = resolve_recall_quotas(
-            &RetrievalConfig::default(),
-            &UttConfig::default(),
+            &retrieval,
+            &utt,
             &stats(Some(1.0), Some(1.0), Some(1.0)),
             100_000,
         )

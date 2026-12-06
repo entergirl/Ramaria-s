@@ -244,8 +244,9 @@ impl std::fmt::Display for InjectionSlot {
 /// - 为"RAG 基座 + 四层注入"建立统一协调池：`max_injection_tokens` 限定
 ///   RAG 摘要与可裁注入块合计的 token 上限（固定骨架与行为层不计入池），
 ///   超限时按 `order` 从低优先通道开始整块丢弃，高优先内容完整保留。
-/// - 默认启用（`enabled=true`）：不启用时走既有各层独立预算 +
-///   `apply_token_budget` 整条截断路径，行为与关池路径逐字段等价。
+/// - 默认关闭（`enabled=false`）：关闭时走各层独立预算 +
+///   `apply_token_budget` 整条截断路径，行为与关池路径逐字段等价（回归红线）；
+///   统一注入池保留为显式可配置能力。
 /// - 通道内渲染预算（行为/知识/脉络的字符预算）不受本池替代，本池是
 ///   通道之上的"第二道总闸"。
 ///
@@ -254,7 +255,7 @@ impl std::fmt::Display for InjectionSlot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InjectionBudgetConfig {
-    /// 协调预算总开关（默认 true = 统一注入池生效）。
+    /// 协调预算总开关（默认 false = 各层独立预算路径）。
     pub enabled: bool,
     /// RAG 摘要 + 可裁注入块合计 token 上限（默认 2400）。
     ///
@@ -284,11 +285,11 @@ impl Default for InjectionBudgetConfig {
     /// 创建默认注入协调预算配置。
     ///
     /// 返回:
-    /// - 机制默认启用（统一注入池生效）；预算上限 2400 token。
+    /// - 机制默认关闭（3.2 检索基线：走各层独立预算路径）；预算上限 2400 token。
     /// - 默认保留顺序：RAG 基座 > 行为 > 知识 > 表达 > 脉络。
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_injection_tokens: 2400,
             max_rag_tokens: 0,
             order: vec![
@@ -318,6 +319,36 @@ impl InjectionBudgetConfig {
     pub fn effective_max_injection_tokens(&self, context_window: usize) -> usize {
         self.max_injection_tokens
             .min(context_window.saturating_mul(2) / 5)
+    }
+}
+
+// =========================================================
+// L3 画像注入配置
+// =========================================================
+
+/// L3 画像注入配置（`[personality]`）。
+///
+/// 职责:
+/// - 控制 L3 性格标签是否进入对话提示词（装配素材层加载掩码）。
+/// - 画像的展示、浏览与推断流程不受本开关影响，只约束对话注入。
+///
+/// 开关约定:
+/// - `inject_enabled=false`（默认）→ 对话提示词不含性格标签块；事实与
+///   persona.toml 纯文本回退同步关闭，与评测 L3 关闭档的装配口径一致。
+/// - `inject_enabled=true` → 恢复按画像装配（性格标签与冷启动回退生效）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonalityConfig {
+    /// L3 画像注入开关（默认 false = 性格标签不进入对话提示词）。
+    pub inject_enabled: bool,
+}
+
+impl Default for PersonalityConfig {
+    /// 创建默认画像注入配置（默认关闭）。
+    fn default() -> Self {
+        Self {
+            inject_enabled: false,
+        }
     }
 }
 

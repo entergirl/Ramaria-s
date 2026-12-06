@@ -321,7 +321,8 @@ async fn phase_c_confidence_and_evidence() {
 // =========================================================
 
 /// 历史用例的 Step 3 回复：既有「工作-持续投入」换含义（Update）、
-/// 新增「社交-外向」（Add），并让同层同分类的旧 accent（社交-温和）失去替代（Deprecate）。
+/// 新增「社交-外向」（Add）。新 accent 在 primary 为空时被结构保底提层，
+/// 旧 accent（社交-温和）在同层同分类已无替代，不应废弃。
 const HISTORY_STEP3_JSON: &str = r#"[
     {
         "layer": "base",
@@ -345,10 +346,10 @@ const HISTORY_STEP3_JSON: &str = r#"[
     }
 ]"#;
 
-/// Phase B 三类动作各写一条画像历史：分类与证据增量有值，Deprecate 增量为 0；
-/// 未命中的 Manual 条目保持生效且不写废弃历史。
+/// Phase B 记录 Add / Update 两类历史（0 废弃）：同层同分类存在新替代才废弃，
+/// 本夹具的替代被结构保底提到 primary，旧 accent 保持生效。
 #[tokio::test]
-async fn phase_b_records_history_for_add_update_deprecate() {
+async fn phase_b_records_history_for_add_and_update_without_deprecate() {
     use ramaria_storage::SqliteStorage;
 
     let db = ramaria_testkit::db().await;
@@ -356,7 +357,7 @@ async fn phase_b_records_history_for_add_update_deprecate() {
     let storage = SqliteStorage::new(pool.clone());
     let uid = common::create_persona(&storage, "char-history", "历史").await;
 
-    // 旧条目：可更新的生效条目、待废弃的 accent、以及 Manual 锚点
+    // 旧条目：可更新的生效条目、保持生效的 accent、以及 Manual 锚点
     let mut update_target = PersonalityTrait::new(
         uid.clone(),
         TraitLayer::Base,
@@ -408,12 +409,15 @@ async fn phase_b_records_history_for_add_update_deprecate() {
     .expect("Phase B 应成功");
     assert_eq!(result.traits_saved, 1, "新标签应写一行");
     assert_eq!(result.traits_updated, 1, "换含义的旧标签应被更新");
-    assert_eq!(result.traits_deprecated, 1, "失去替代的 accent 应废弃");
+    assert_eq!(
+        result.traits_deprecated, 0,
+        "替代被结构保底提层后不同层，不应废弃旧 accent"
+    );
 
     let rows = ramaria_storage::repo::traits::list_history_by_persona(&pool, &uid)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 3, "Add / Update / Deprecate 各写一条历史");
+    assert_eq!(rows.len(), 2, "Add / Update 各写一条历史（无废弃）");
 
     let action_row = |action: TraitHistoryAction| {
         rows.iter()
@@ -439,22 +443,40 @@ async fn phase_b_records_history_for_add_update_deprecate() {
         updated.evidence_delta > 0.0,
         "更新历史的证据增量应按新旧差值记录"
     );
-
-    let deprecated = action_row(TraitHistoryAction::Deprecate);
-    assert_eq!(deprecated.trait_id, stale_id);
-    assert_eq!(
-        deprecated.category.as_deref(),
-        Some("社交"),
-        "废弃历史应有分类"
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.action == TraitHistoryAction::Deprecate),
+        "无同层同分类替代时不应写废弃历史"
     );
-    assert_eq!(deprecated.evidence_delta, 0.0, "废弃不改变证据量");
-    assert_eq!(deprecated.status, TraitStatus::Deprecated);
 
-    // Manual 未命中：状态保持生效，且不写废弃历史
+    // 结构保底：primary 为空时由 accent 置信度最高者补位 → 新标签最终落 primary
     let traits = storage
         .list_traits_by_persona_all_statuses(&uid)
         .await
         .unwrap();
+    let promoted = traits
+        .iter()
+        .find(|t| t.trait_label == "社交-外向")
+        .unwrap_or_else(|| panic!("新标签应已落库: {traits:#?}"));
+    assert_eq!(
+        promoted.layer,
+        TraitLayer::Primary,
+        "新标签应被结构保底从 accent 补位到 primary"
+    );
+
+    // 旧 accent 在同层（accent）已无替代，保持生效
+    let stale_row = traits
+        .iter()
+        .find(|t| t.id == stale_id)
+        .expect("旧 accent 行应存在");
+    assert_eq!(
+        stale_row.status,
+        TraitStatus::Active,
+        "同层同分类无替代时旧 accent 保持生效"
+    );
+
+    // Manual 未命中：状态保持生效，且不写废弃历史
     let manual_row = traits
         .iter()
         .find(|t| t.id == manual_id)

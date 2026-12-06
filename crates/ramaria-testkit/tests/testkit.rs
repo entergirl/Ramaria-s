@@ -23,14 +23,14 @@ async fn db_applies_full_migration() {
     .fetch_one(pool)
     .await
     .expect("统计表数失败");
-    assert_eq!(tables, 29, "迁移后应有 29 张业务表");
+    assert_eq!(tables, 30, "迁移后应有 30 张业务表");
 
     let row = sqlx::query("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .fetch_one(pool)
         .await
         .expect("读取 schema_version 失败");
     let version: String = row.get("value");
-    assert_eq!(version, "4", "schema 版本应与 migration 写入一致");
+    assert_eq!(version, "5", "schema 版本应与 migration 写入一致");
 
     db.close().await;
 }

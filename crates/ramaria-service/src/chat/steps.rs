@@ -234,7 +234,8 @@ pub(super) async fn prepare_request(
     let examples = step_load_examples(storage, config, &persona, eval).await;
 
     // ---- 12. 系统 Prompt 装配（协调路径可能裁剪 / 丢弃 RAG，以结果回写记忆上下文） ----
-    // 素材层掩码：评测按知识 / L3 / 表达掩码关层，产品路径默认全开；
+    // 素材层掩码：评测按知识 / L3 / 表达掩码关层；产品路径的 L3 由
+    // `[personality].inject_enabled` 控制（默认关），事实照常加载；
     // 表达层沿用 `style_enabled` 原逻辑，只在评测关闭 style 时收缩。
     let material = match eval {
         Some(options) => MaterialLoadMask {
@@ -242,7 +243,11 @@ pub(super) async fn prepare_request(
             traits: options.mask.l3,
             plain_fallback: options.mask.l3,
         },
-        None => MaterialLoadMask::default(),
+        None => MaterialLoadMask {
+            facts: true,
+            traits: config.personality.inject_enabled,
+            plain_fallback: config.personality.inject_enabled,
+        },
     };
     let style_enabled = config.style.enabled && eval.is_none_or(|options| options.mask.style);
     // 脉络层候选：召回单元 + 近期脉络单元，统一贪心选择后分流渲染
@@ -309,7 +314,7 @@ pub(super) async fn prepare_request(
         observation.injected_tokens =
             text_tokens(memory_context.as_deref()) + text_tokens(utt_context.as_deref());
         observation.utt_chars = text_chars(utt_context.as_deref());
-        observation.l3_traits = count_active_traits(storage, &persona, eval).await;
+        observation.l3_traits = count_active_traits(storage, config, &persona, eval).await;
     }
 
     // ---- 13. Token 预算与 ChatRequest ----
@@ -352,14 +357,20 @@ pub(super) async fn prepare_request(
 /// 评测记录：画像层可注入的活跃标签数。
 ///
 /// 说明:
-/// - 产品路径（`eval=None`）与画像掩码关闭时返回 0，不查库；
+/// - 评测路径按层掩码判定；产品路径按 `[personality].inject_enabled` 判定，
+///   关闭（默认）时返回 0，不查库；
 /// - 读取失败记 warn 并按 0 记录，不阻塞生成。
 async fn count_active_traits(
     storage: &dyn StorageBackend,
+    config: &RamariaConfig,
     persona: &str,
     eval: Option<&EvalChatOptions>,
 ) -> usize {
-    if !eval.is_some_and(|options| options.mask.l3) {
+    let injected = match eval {
+        Some(options) => options.mask.l3,
+        None => config.personality.inject_enabled,
+    };
+    if !injected {
         return 0;
     }
     match storage.list_traits_by_persona(persona).await {
@@ -386,3 +397,10 @@ pub(super) fn normalize_persona(persona: Option<&str>) -> String {
 fn persona_explicit(persona: Option<&str>) -> bool {
     persona.is_some_and(|value| !value.trim().is_empty())
 }
+
+// =========================================================
+// 单元测试
+// =========================================================
+
+#[cfg(test)]
+mod tests;

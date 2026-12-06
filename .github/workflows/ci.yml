@@ -1,13 +1,14 @@
 # Ramaria Rust CI
 # job 集合：build-and-test（Windows）/ coverage（Windows）/ structure-check（Ubuntu，秒级）/
 #           contract-check（Ubuntu，秒级：契约 / 配置 / schema / 前端结构）/
-#           frontend-check（Ubuntu：前端安装 / 构建 / 测试）
+#           frontend-check（Ubuntu：前端安装 / 构建 / 测试）/
+#           dependency-check（Ubuntu：依赖漏洞 / 许可证 / 来源 / 禁令）
 # 规则：
 #   - Windows 编译 + 单元测试（v1.0 首发 Windows，macOS/Linux 延后）
 #   - 不跑真实 LLM，不下 embedding 模型，不打包 Tauri
 #   - 阻塞条件：cargo build / test / clippy / fmt 全部通过；coverage 行覆盖率低于阈值即失败；
-#     structure-check 结构红线达标（脚本非零退出码即失败）
-#   - deny.toml 保留在仓库但无 CI 消费（License Check / Security Audit 两个 job 已移除，待恢复）
+#     structure-check 结构红线达标（脚本非零退出码即失败）；dependency-check 的 cargo deny 非零即失败
+#   - 依赖扫描配置以 deny.toml 为单源，例外须在配置内注明原因
 
 name: CI
 
@@ -171,3 +172,33 @@ jobs:
       - name: Test
         run: npm run test
         working-directory: crates/ramaria-desktop/frontend
+
+  # ---- 依赖扫描（阻塞） ----
+  # 全量 cargo deny check：安全公告（RustSec）/ 许可证 / 来源 / 禁令，配置以 deny.toml 为单源。
+  # 首次运行会克隆 RustSec 公告库，公告库缓存后复查为秒级；非零退出码即失败。
+  dependency-check:
+    name: Dependency Check (cargo-deny)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Cache cargo-deny advisory db
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: advisories-${{ hashFiles('Cargo.lock') }}
+          restore-keys: advisories-
+
+      - name: Run cargo deny
+        run: cargo deny check
+

@@ -775,7 +775,10 @@ async fn scheduled_check_l2_age_uses_occurred_at() {
 // 级联入口（无桌面批处理）
 // =========================================================
 
-/// L2 事件提取的规范回复（工作 / 加班主题）。
+/// L2 候选枚举的规范回复（单簇三条 L1，来源序号为 1-based）。
+const CASCADE_L2_CANDIDATE_JSON: &str = r#"{"candidates": [{"title": "频繁加班", "summary": "用户最近工作压力很大，经常加班到深夜", "source_l1_indexes": [1, 2, 3], "confidence": 0.9}]}"#;
+
+/// L2 字段展开的规范回复（工作 / 加班主题）。
 const CASCADE_L2_EVENT_JSON: &str = r#"{"events": [{"title": "频繁加班", "summary": "用户最近工作压力很大，经常加班到深夜", "keywords": "工作,加班", "confidence": 0.9}]}"#;
 
 /// L3 推断 Step1 回复（分类信号 JSON 对象）。
@@ -818,6 +821,7 @@ async fn cascade_consumes_l1_to_l3_and_reports_counts() {
     let (engine, storage, dir) = cascade_engine(
         "cascade-l3",
         &[
+            CASCADE_L2_CANDIDATE_JSON,
             CASCADE_L2_EVENT_JSON,
             CASCADE_L3_STEP1_JSON,
             CASCADE_L3_STEP2_JSON,
@@ -869,7 +873,11 @@ async fn cascade_consumes_l1_to_l3_and_reports_counts() {
 /// 级联到 L2：只做事件提取，不产标签，事件保持未吸收。
 #[tokio::test]
 async fn cascade_until_l2_skips_l3() {
-    let (engine, storage, dir) = cascade_engine("cascade-l2", &[CASCADE_L2_EVENT_JSON]).await;
+    let (engine, storage, dir) = cascade_engine(
+        "cascade-l2",
+        &[CASCADE_L2_CANDIDATE_JSON, CASCADE_L2_EVENT_JSON],
+    )
+    .await;
     seed_persona(&storage, "char-0001").await;
     seed_cascade_l1(&storage).await;
 
