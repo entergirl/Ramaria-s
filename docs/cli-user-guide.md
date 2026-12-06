@@ -1,19 +1,25 @@
-# Ramaria CLI 使用指南（3.0）
+# Ramaria CLI 使用指南（3.2）
 
-> 版本：3.0
+> 版本：3.2
 > 适用平台：Windows 首发（源码可在 macOS / Linux 构建）
 > 读者：进阶用户、脚本与 Agent 开发者
 > 相关文档：[桌面使用指南](desktop-user-guide.md)、[隐私说明](privacy-notice.md)、[默认配置模板](../config/default.toml)
 
-`ramaria` 是 Ramaria 的命令行入口，覆盖首次配置、对话、记忆查询、导入导出、人格与规则管理、社交通道维护、MCP 服务端与评估探针，共 **21 个顶层子命令**。CLI 与桌面共用同一套服务层实现；默认数据目录相互独立，但可以用 `--db` 指向桌面的数据库共享同一份记忆。
+`ramaria` 是 Ramaria 的命令行入口，覆盖首次配置、对话、记忆查询、导入导出、人格与规则管理、社交通道维护、MCP 服务端与评测。CLI 与桌面共用同一套服务层实现，默认使用同一份数据目录。
 
 ---
 
 ## 1. 安装与运行
 
-### 1.1 发行安装包不随带 CLI
+### 1.1 独立 CLI 包
 
-Releases 页面的 Windows 安装包（`Ramaria_<版本>_x64-setup.exe`）只包含桌面应用，不附带 `ramaria` 命令行，也不会写入 PATH。使用 CLI 需要从源码构建，或取得已构建的二进制。
+发行页除桌面安装包外，另提供 `Ramaria_<版本>_cli_x64.zip`：
+
+1. 解压到任意目录（例如 `C:\Tools\Ramaria`）；
+2. 直接运行 `ramaria.exe`，无需安装、无需加入 PATH；
+3. 需要全局命令时，可自行把解压目录加入 PATH。
+
+桌面安装器不捆绑 CLI、不写 PATH。MCP 客户端配置请填写解压后的绝对路径。
 
 ### 1.2 从源码构建
 
@@ -30,24 +36,28 @@ cargo build -p ramaria-cli
 # 发布构建：cargo build -p ramaria-cli --release
 ```
 
-把 `target\debug` 或 `target\release` 加入 PATH，或创建 `ramaria.cmd` 快捷入口：
+### 1.3 数据库路径与首次配置
 
-```bat
-@echo off
-"%~dp0target\debug\ramaria.exe" %*
-```
+CLI 的数据库路径按以下顺序解析，命中即停：
 
-### 1.3 建议先完成桌面首次配置
+1. `--db <PATH>`；
+2. `RAMARIA_DB_PATH`；
+3. `RAMARIA_DATA_DIR` 目录下的 `ramaria.db`；
+4. `%APPDATA%\Ramaria\data\ramaria.db`。
 
-**3.0 已知限制**：`ramaria setup` 会写入后端配置与凭据，但不会写入桌面首次配置的完成标记（`settings.setup_completed_at`）。如果这个库从未在桌面走完三步配置向导，`ask` / `chat` 会被状态门禁拒绝（提示尚未就绪）。
-
-因此，**全新库的首次使用请先在桌面应用完成配置向导**，再用 `--db` 指向同一个数据库：
+CLI **不再**默认读取当前工作目录的 `data/ramaria.db`。需要与桌面共享记忆时，用 `--db` 指向桌面库：
 
 ```bash
 ramaria --db "%APPDATA%\Ramaria\data\ramaria.db" status
 ```
 
-只使用 CLI 完成首次配置并进行对话的 headless 场景暂不完整可用；导入、查询、导出等命令不受该门禁影响。该问题转 3.0.1 修复。已有桌面配置的库可以直接用 CLI 调整后端、导入、查询与导出。
+全新库可直接由 CLI 完成首次配置：
+
+```bash
+ramaria --db "C:\Ramaria\data\ramaria.db" setup --provider deepseek --model deepseek-chat
+```
+
+`setup` 由服务层统一写入配置与完成标记；配置完成后 `ask` / `chat` 即可使用，不再要求先打开桌面。
 
 ---
 
@@ -57,11 +67,10 @@ ramaria --db "%APPDATA%\Ramaria\data\ramaria.db" status
 
 | 选项 | 说明 |
 |------|------|
-| `--db <PATH>` | 数据库文件路径。默认 `data/ramaria.db`（相对当前工作目录）；可用 `RAMARIA_DB_PATH` 覆盖。建议始终显式传入绝对路径。 |
+| `--db <PATH>` | 数据库文件路径；缺省按 §1.3 解析。建议脚本始终显式传入绝对路径。 |
 | `--json` | 全局 JSON 信封：stdout 仅输出 `{"ok":true,"data":…}` / `{"ok":false,"error":{…}}`。`setup` / `chat` 为交互式命令，不支持该选项。 |
 | `--yes` | 自动确认隐私、删除、导入等确认点；非 TTY 且未传 `--yes` 时不挂起，直接失败并提示。 |
 | `--quiet` | 抑制 stderr 的 info / success / warn 提示，仅保留错误输出。 |
-| `--skip-validate` | 跳过 LLM 连接验证，仅对 `setup` 生效。 |
 
 `--db` 是全局选项，建议放在子命令之前：
 
@@ -73,7 +82,7 @@ ramaria --db "C:\path\to\ramaria.db" memory l1
 
 - stdout 只输出数据；状态、提示与警告走 stderr。
 - 文本模式适合人读；`--json` 适合脚本与 Agent。
-- 时间戳在 `--json` 中统一为 ISO-8601 UTC（如 `2026-10-27T08:00:00Z`）。
+- 时间戳在 `--json` 中统一为 ISO-8601 UTC（如 `2026-12-06T08:00:00Z`）。
 - 退出码：
 
 | 退出码 | 含义 |
@@ -81,42 +90,44 @@ ramaria --db "C:\path\to\ramaria.db" memory l1
 | `0` | 成功 |
 | `2` | 参数错误（clap） |
 | `3` | LLM / 嵌入 / 存储后端不可用（可重试类） |
-| `4` | 业务校验失败（参数不合法、隐私拒绝、`--results` 缺失等） |
+| `4` | 业务校验失败（参数不合法、隐私拒绝、缺少运行 id 等） |
 | `1` | 其它失败（配置、序列化、IO、导入格式等） |
 
-`ask --json` 是**事件流**，不是全局信封：每行一个 `{"type":"delta|done|error",…}`。流中出现错误事件时进程会以非零码退出，消费端不要只看事件行。
+`ask --json` 是**事件流**，不是全局信封：每行一个 `{"type":"delta|done|error",…}`。流中出现错误事件时进程会以非零码退出。
 
 ### 2.3 环境变量
 
 | 变量 | 作用 |
 |---|---|
 | `RAMARIA_DB_PATH` | 覆盖 CLI 的 `--db` 默认值（显式 `--db` 优先）。 |
-| `RAMARIA_DATA_DIR` | 桌面应用的数据根目录；CLI 的 `persona reload` 也会在该目录下查找 `personas/`。它**不改变** CLI 的数据库路径。 |
+| `RAMARIA_DATA_DIR` | 数据根目录；CLI 默认库位于其下的 `ramaria.db`，`persona reload` 也在该目录查找 `personas/`。 |
+| `RAMARIA_API_KEY` | `setup` 的线上 API Key 输入，避免写入 shell 历史。 |
 | `RUST_LOG` | 日志级别：`error` / `warn` / `info` / `debug` / `trace`，默认 `info`。 |
 
 ---
 
 ## 3. 快速开始
 
-### 3.1 已有桌面配置的库
+### 3.1 使用桌面库
 
 ```bash
-# 探活：状态、provider、模型、数据库路径
 ramaria --db "%APPDATA%\Ramaria\data\ramaria.db" status
-
-# 单条提问
 ramaria --db "%APPDATA%\Ramaria\data\ramaria.db" ask "用一句话介绍你自己"
-
-# 交互式对话
 ramaria --db "%APPDATA%\Ramaria\data\ramaria.db" chat
-
-# 查看记忆
 ramaria --db "%APPDATA%\Ramaria\data\ramaria.db" memory l1
 ```
 
 ### 3.2 全新库
 
-请先在桌面完成配置向导，再按 3.1 使用。`ramaria setup` 仍可用于已有桌面配置的库（例如切换 provider、补充嵌入路径），但它不会替代桌面首次配置。
+```bash
+# 非交互配置；嵌入模型可省略，省略时向量通道降级
+ramaria --db "C:\Ramaria\data\ramaria.db" setup \
+  --provider deepseek --model deepseek-chat --api-key <key>
+
+ramaria --db "C:\Ramaria\data\ramaria.db" ask "你好"
+```
+
+`setup --no-validate` 只跳过末尾健康探测，配置与完成标记照常写入。嵌入模型路径可用 `--embedding-path` 指定，也可在 `config.toml` 中设置。
 
 ### 3.3 常用任务
 
@@ -140,19 +151,26 @@ ramaria --db <库路径> diagnostics --output diag.zip
 
 ### 4.1 对话
 
-#### `ramaria setup` — 后端配置向导
-
-交互式四步：选择 Provider → 填 Base URL → 选填嵌入模型路径 → 线上 provider 填 API Key；随后初始化人格并刷新状态。
+#### `ramaria setup` — 首次配置
 
 ```bash
 ramaria --db <库路径> setup
-ramaria --db <库路径> setup --skip-validate
+ramaria --db <库路径> setup --provider deepseek --model deepseek-chat --api-key <key>
+ramaria --db <库路径> setup --provider openai --base-url https://api.openai.com/v1 --no-validate
 ```
 
+| 参数 | 说明 |
+|---|---|
+| `--provider` | `lmstudio` / `lm_studio` / `lm-studio` / `deepseek` / `openai`；给出即转非交互。 |
+| `--base-url` | 服务地址；缺省用 provider 默认值。 |
+| `--model` | 模型标识；缺省用 provider 默认模型。 |
+| `--api-key` | 线上 API Key；也可用 `RAMARIA_API_KEY`。 |
+| `--embedding-path` | 本地嵌入模型目录；缺省保留已保存路径。 |
+| `--no-validate` | 跳过末尾 LLM 健康探测；配置与完成标记照常写入。 |
+
 - 不支持 `--json`。
-- `--skip-validate` 跳过末尾的 LLM 连接验证；配置本身仍会保存。
-- 不写桌面首次配置完成标记，限制见 §1.3。
 - API Key 只进 Windows 凭据管理器，不写入 `config.toml`。
+- 首次线上调用仍需隐私确认。
 
 #### `ramaria ask` — 单条消息
 
@@ -167,7 +185,7 @@ ramaria ask "今天心情如何" --json
 | 参数 | 说明 |
 |---|---|
 | `<MESSAGE>` | 用户消息，可多词。 |
-| `--persona <UID>` | 目标人格；不指定时用默认对话人格（缺省 `rama-0001`）。 |
+| `--persona <UID>` | 目标人格；缺省用默认对话人格。 |
 | `--session <UUID>` | 复用已有会话；不指定则新建。 |
 | `--no-stream` | 等待完整回复后一次性输出。 |
 | `--json` | 事件流输出；`--no-stream --json` 聚合为单个 `done`。 |
@@ -188,7 +206,7 @@ ramaria --db <库路径> chat
 | `/help`、`/?` | 显示帮助 |
 
 - 启动时创建新会话；空闲超过 `[session].l1_idle_minutes`（默认 10 分钟）后自动关闭并重建。
-- 与桌面不同，CLI REPL 退出会关闭活跃会话；桌面退出不会强制封存。
+- `chat` 不支持 `--json`。
 
 ### 4.2 记忆
 
@@ -205,6 +223,7 @@ ramaria memory --persona rama-0001 --limit 20 --offset 0
 
 - 层级别名：`l1`↔`summary`、`l2`↔`events`、`l3`↔`profile`。
 - L1 时间行按**发生时间**显示；`--json` 条目含 `occurred_at`，并保留 `created_at`。
+- L2 / L3 默认只展示 `active` 条目；L3 候选条目不注入、不展示。
 - `--limit` 1–500；`--offset` 用于分页。
 
 #### `ramaria blocks` — 话语块管理（`utt` 为别名）
@@ -227,14 +246,14 @@ ramaria index rebuild --json
 ```
 
 - 在当前进程内同步重建 BM25、向量与图谱索引，完成后输出文档数与耗时（文档数为 L1 + L2，不含 utt 块）。
-- 3.0 已删除 `AppState::Indexing`；索引状态由 `IndexStatus` 单独表达。桌面端的重建是后台任务并发送 `index-progress`，CLI 这里是同步命令。
+- 索引状态由 `IndexStatus` 单独表达；桌面端的重建是后台任务并发送 `index-progress`，CLI 这里是同步命令。
 - `--json` 输出 `doc_count` / `state` / `elapsed_ms`。
 
 ### 4.3 数据
 
 #### `ramaria import` — 聊天记录导入
 
-只支持 QQChatExporter v6.x 导出的 JSON；TXT、PCQQ 与 Telegram 导出不在 3.0 范围。
+只支持 QQChatExporter v6.x 导出的 JSON；TXT、PCQQ 与 Telegram 导出不在当前范围。
 
 ```bash
 # 快速导入：L0 + 图片理解 + L1
@@ -271,7 +290,7 @@ ramaria import qq --file chat.json --side other
 | `--no-report` | 不输出解析报告（报告含导出者 / 对方标识，默认掩码版）。 |
 | `--force` | 跳过确认（等同 `--yes` 双保险）。 |
 
-导入流程：解析 → 报告 → 确认 → L0 写入 → 导入后处理（图片理解 → L1 → 深度级联）。重复消息按导入指纹去重。图片理解能力不可达时附件保持待处理，可稍后续跑。
+导入流程：解析 → 报告 → 确认 → L0 写入 → 导入后处理（图片理解 → L1 → 深度级联）。快速导入保留记录并生成摘要，只跳过 L2/L3；重复消息按导入指纹去重。图片理解能力不可达时附件保持待处理，可稍后续跑。
 
 #### `ramaria import continue` — 续跑导入后处理
 
@@ -345,18 +364,17 @@ ramaria config set utt.theta_gap_minutes 30
 |---|---|
 | `list` | 显示后端配置、状态与 settings 表；API Key 遮蔽。 |
 | `get <KEY>` | 支持 `provider` / `base_url` / `model_id` / `temperature` / `max_tokens` / `api_key` / `state` / `embedding_model_path`，以及 `utt.*` / `bridge.*` 与 settings 键。 |
-| `set <KEY> <VALUE>` | 支持 `provider` / `base_url` / `model_id` / `temperature` / `max_tokens` / `api_key` / `embedding_model_path`，以及 `utt.*` / `bridge.*` 与已存在的 settings 键。 |
+| `set <KEY> <VALUE>` | 支持相同键面；`utt.*` / `bridge.*` 走文件 + DB 双写。 |
 
 - `api_key` 只写 Windows 凭据管理器，不落配置文件；本地 provider 会提示无需 API Key。
 - `utt.*` / `bridge.*` 走文件 + DB 双写；桌面端需重启应用。
-- 切换 provider 后，线上 provider 需重新完成隐私确认。
+- 切换线上 provider 后需重新完成隐私确认。
 
 #### `ramaria persona` — 人格管理
 
 ```bash
 ramaria persona list
 ramaria persona show
-ramaria persona reload
 ramaria persona reload --uid rama-0001
 ramaria persona import preset.toml --dry-run
 ramaria persona import preset.json --into rama-0001 --no-ai
@@ -365,6 +383,8 @@ ramaria persona export rama-0001 --with-examples
 ramaria persona prompt rama-0001
 ramaria persona prompt rama-0001 --input "今天有点累"
 ramaria persona allow-inference rama-0001 --label openness
+ramaria persona infer rama-0001
+ramaria persona infer rama-0001 --all-events
 ```
 
 | 子命令 | 说明 |
@@ -376,6 +396,7 @@ ramaria persona allow-inference rama-0001 --label openness
 | `export` | 导出人格为预设 TOML；默认不含对话示例，`--with-examples` 才包含真实示例。 |
 | `prompt` | 只读查看 System Prompt；缺省为静态段，`--input` 走含召回的全量预览。 |
 | `allow-inference` | 允许推断管线接管该人格的手工画像；`--label` 可重复，缺省全部。 |
+| `infer` | 从既有事件强制重跑画像层，不重建消息 / L1 / L2；`--all-events` 连同已吸收事件一起读取。 |
 
 - 导入不保证 LLM 拆解成功：拆解失败或隐私未确认时，原文保留在人格配置里，人格照常建成。
 - 桌面端的人格文件在安装资源 `config/personas`；CLI `reload` 按 `RAMARIA_DATA_DIR/personas`、`config/personas` 的顺序探测。
@@ -395,66 +416,69 @@ ramaria rule relearn --persona rama-0001
 ramaria rule clusters --persona rama-0001 --theta-nb 0.6
 ```
 
-- `delete` 是 CLI 独有的破坏性操作；3.0 桌面规则页不提供删除与重新推断。
-- `edit` / `disable` 会写 `feedback_log`；`relearn` 重新聚类并替换 Auto 规则；`clusters` 只读，可用 `--theta-nb` / `--min-cluster-size` / `--beta1` / `--beta2` / `--theta-join` 做档位摸底。
-- 规则文本与证据链均为脱敏内容，不落原文。
+- `edit` 后规则转 Manual 强锚点，并写 S1 反馈。
+- `delete` 是 CLI 独有的破坏性操作；桌面规则页不提供删除与重新推断。
+- `relearn` 基于全部事件重新聚类并替换 Auto 规则；`clusters` 只读统计聚类结构，不写库、不调 LLM。
+- `evidence` 只返回结构化字段与摘要，不返回原文与完整提示词。
 
-#### `ramaria fact` — 知识事实
-
-```bash
-ramaria fact list --persona char-0001 --field interests
-ramaria fact show 3
-```
-
-只读查询 active 事实与版本链；**不提供删除**（CLI 与桌面一致）。
-
-#### `ramaria keyword` — 关键词池
+#### `ramaria style` — 表达层统计
 
 ```bash
-ramaria keyword list
-ramaria keyword show "加班"
-ramaria keyword seed "加班" "吐槽"
-ramaria keyword alias list
-ramaria keyword alias confirm "摸鱼"
-ramaria keyword alias reject "摸鱼"
+ramaria style update --persona rama-0001
 ```
 
-`keyword_pool` 有三态：规范词 / 已确认别名 / 待确认别名。待确认别名由关键词建议用例登记，`alias list` 可能为空；`seed` 幂等，不递增使用次数。
+基于全部消息重算五维统计，并生成 / 替换自动风格规则；适用于没有封存来源的导入人格。
 
-#### `ramaria style` — 表达层风格统计
+#### `ramaria channel` — 社交通道
 
 ```bash
-ramaria style update --persona char-0001
+ramaria channel status
+ramaria channel bindings
+ramaria channel bind qq "c2c:10001" --persona char-0001 --enable --allow-proactive
 ```
 
-基于该人格全部消息重算五维风格统计并生成 / 替换自动风格规则；样本不足时标注「数据不足」。
-
-#### `ramaria channel` — 社交通道维护
-
-```bash
-ramaria --db <库路径> channel status
-ramaria --db <库路径> channel bindings
-ramaria --db <库路径> channel bind qq c2c:10001 --persona rama-0001 --enable --allow-proactive
-```
-
-- `status`：总开关 / 平台开关 / WS 地址 / 凭据是否已配置；**运行连接态只在桌面可见**。
-- `bindings`：列出外部会话 ↔ 本机人格 / 启用 / 允许主动。
-- `bind`：写入或更新绑定；`--persona` 缺省保持现值，`--enable` / `--disable` 与 `--allow-proactive` / `--deny-proactive` 成对互斥。
-- 凭据不提供 CLI 明文入口，请在桌面「设置 → 社交与接入」填写；连接由桌面托管，CLI 不建立连接。
+- 连接由桌面托管；CLI 只做配置与绑定维护，不启动常驻服务。
+- `bind` 的 `--enable` / `--disable`、`--allow-proactive` / `--deny-proactive` 互斥。
+- 凭据不提供 CLI 明文入口，请在桌面「设置 → 社交与接入」填写。
 
 #### `ramaria sticker` — 表情资产
 
 ```bash
-ramaria --db <库路径> sticker add smile.png --description "开心" --tag 开心 --tag 摸鱼
-ramaria --db <库路径> sticker list
-ramaria --db <库路径> sticker update 1 --description "坏笑" --tag 摸鱼
-ramaria --db <库路径> sticker remove 1
+ramaria sticker add cat.png --description "猫猫" --tag 可爱
+ramaria sticker list
+ramaria sticker update 1 --description "坏笑" --tag 摸鱼
+ramaria sticker remove 1
 ```
 
 - 资产文件复制到数据库同级的 `stickers/`；`remove` 同时删除文件。
 - 单张资产上限 20 MB；社交出站图片上限 8 MB；未命中降级为纯文字。
 - 本地对话不使用表情资产；Telegram 出站附件未实现（表情按文本占位降级）。
-- 3.0 没有表情管理界面，仅 CLI。
+- 当前没有表情管理界面，仅 CLI。
+
+#### `ramaria fact` — 知识事实（只读）
+
+```bash
+ramaria fact list --persona rama-0001 --field interests
+ramaria fact show 12
+```
+
+- 只列 `active` 事实；`--field` 可取 `basic_info` / `personal_status` / `interests` / `social` / `history` / `recent_context` / `speaking_style`。
+- `show` 含完整版本链；双端不提供删除。
+
+#### `ramaria keyword` — 关键词词典
+
+```bash
+ramaria keyword list
+ramaria keyword show 工作压力
+ramaria keyword seed 职场焦虑 工作压力
+ramaria keyword alias list
+ramaria keyword alias confirm 职场焦虑
+ramaria keyword alias reject 职场焦虑
+```
+
+- `seed` 幂等注入规范词，不递增使用计数。
+- `alias confirm` 把待确认别名合并到建议规范词；`reject` 晋升为独立规范词。
+- **不要对 `keyword_pool` 执行 VACUUM**：别名指向隐式 rowid。
 
 #### `ramaria diagnostics` — 诊断导出
 
@@ -489,37 +513,47 @@ ramaria --db "%APPDATA%\Ramaria\data\ramaria.db" mcp serve
 - 以 stdio 启动 MCP 服务端，七个工具：`memory_recall` / `chat_send` / `chat_ingest` / `persona_list` / `persona_get` / `chat_history` / `privacy_confirm`。
 - 门禁取自 `[mcp]`：`enabled`（默认关闭）/ `allow_ingest` / `allow_seal` / `allowed_personas` / `allow_raw_text` / `max_items` / `max_chars`。
 - stdout 只承载协议消息，日志走 stderr；退出时最多等待在途任务 15 秒。
-- `--db` 建议放在 `mcp` 之前；客户端配置片段可在桌面「设置 → 社交与接入 → MCP」一键复制。
+- 客户端配置应使用 CLI 的绝对路径，并在参数中显式带 `--db`。
 - 配置或凭据改动后需重启客户端连接。
 
-#### `ramaria probe` — 评估探针（开发者）
+#### `ramaria eval` — 评测（开发者，dev-only）
 
-探针用于离线评估，不参与日常使用。数据集与报告均为本地文件；`probe run` 会真实写库、真实调用 LLM。
+`ramaria eval` 不随安装包发布，需要本地语料与模型；无子命令时进入评测台（TUI，非 TTY 回退行模式）。
 
 ```bash
-ramaria probe build --output probe-dataset.json
-ramaria probe run --dataset probe-dataset.json --output probe-results.json --json
-ramaria probe evaluate --results probe-results.json --dataset probe-dataset.json --output eval.json
-ramaria probe report --results probe-results.json --evaluation eval.json --output report.md
-ramaria probe baseline --window-hours 24 --json
+# 评测台：沙盒默认继承当前配置；也可指定独立后端
+ramaria eval
+ramaria eval --backend local --base-url http://localhost:1234/v1 --model <model>
+
+# 批量运行 / 判分 / 报告
+ramaria eval run --corpus lifebench --matrix matrix.toml --output .eval/runs/run1
+ramaria eval score <run_id>
+ramaria eval report <run_id> --oracle <oracle_run_id> --compare <baseline_run_id>
+
+# 语料、基线、oracle、冻结与比较
+ramaria eval corpus verify lifebench --language zh
+ramaria eval baseline --corpus lifebench --tier u10-y1 --language zh
+ramaria eval oracle <run_id> --pipeline oracle-raw-1600
+ramaria eval freeze --run <run_id> --run <run_id>
+ramaria eval compare <left_run_id> <right_run_id>
 ```
 
-| 子命令 | 用途 | 关键参数 |
-|---|---|---|
-| `build` | 从导入数据构建三维测试集（语气 / 事实 / 情感） | `--persona` / `--questions-per-dim` / `--seed` / `--source` / `--output` |
-| `run` | 按档位批量运行对话管线 | `--dataset` / `--variants` / `--limit` / `--rebuild-utt` / `--no-rebuild-utt` / `--repeat` |
-| `evaluate` | 事实维 golden + 语气维本地 judge + 情感维 rubric | `--results` / `--dataset` / `--no-tone-judge` |
-| `report` | 档位对比 / 消融报告 | `--evaluation` / `--calibration` / `--ablation` |
-| `baseline` | 主动对话投递 / 回应 / 判据计数，只读 | `--window-hours`（`0` = 不限） |
+| 子命令 | 用途 |
+|---|---|
+| `run` | 按语料与矩阵批量运行；`--corpus` / `--matrix` / `--output`。 |
+| `corpus verify` | 校验本地语料完整性；`--language` 可限中文或英文。 |
+| `baseline` | 生成基线库与指纹；`--corpus` / `--tier` / `--language` / `--artifacts`。 |
+| `score` | 对已有运行判分；`--no-judge` 只产出确定性指标。 |
+| `report` | 生成报告；`--oracle` 指定 oracle 运行，`--compare` 可重复。 |
+| `oracle` | 以预置上下文跑压缩层 oracle；`--pipeline` 取 `oracle-l1` / `oracle-l1+evidence` / `oracle-raw-1600` / `oracle-raw-full`。 |
+| `freeze` | 重算并冻结可答题集；`--run` 必填，`--check` 只核对不写盘。 |
+| `compare` | 两次已判分运行的逐题配对比较；`--ignore-budget` 按档位与管线配对。 |
+| `scale` | 单基线库规模测量；`--target` 必填，可调冷跑 / 热跑次数与查询。 |
+| `l2-rerun` | 在基线副本上重置 L2 并重跑事件提取；`--target` 必填，`--batch-by` 取 `l1-count` / `session`。 |
 
-注意：
-
-- `--rebuild-utt` 会按档位参数清空并重建数据库中的 utt 块；建议对副本库运行。
-- `evaluate` 的语气维只在本地 LM Studio 上运行，线上后端自动跳过。
-- `probe run` 会真实写会话与消息；线上 provider 需隐私确认（`--yes`）。
-- `probe evaluate` / `report` 缺少 `--results` 时退出码为 `4`。
-
-探针的完整档位、消融与统计口径见项目技术报告（`对话-事件-人格画像系统技术报告`）。
+- 评测命令会真实调用 LLM；线上后端需完成隐私确认（`--yes`）。
+- 语料、基线库与运行产物只写入评测根（默认 `.eval/`），不写用户库、不继承用户配置。
+- 完整判定线、产物结构与统计口径见 [架构决策](../../docs/dev/00-architecture/arch-decisions.md) §14。
 
 ---
 
@@ -529,27 +563,27 @@ ramaria probe baseline --window-hours 24 --json
 
 | 项 | CLI 默认 | 桌面默认 |
 |---|---|---|
-| 数据库 | `data/ramaria.db`（相对 CWD） | `%APPDATA%\Ramaria\data\ramaria.db` |
+| 数据库 | `%APPDATA%\Ramaria\data\ramaria.db`（可用 `--db` / `RAMARIA_DB_PATH` / `RAMARIA_DATA_DIR` 覆盖） | `%APPDATA%\Ramaria\data\ramaria.db` |
 | 配置 | 数据库同目录 `config.toml` | `%APPDATA%\Ramaria\data\config.toml` |
 | 日志 | stderr（CLI 不写桌面日志文件） | `%APPDATA%\Ramaria\data\logs\ramaria.log` |
 | 凭据 | Windows 凭据管理器 | Windows 凭据管理器 |
 
-- CLI 与桌面默认独立；用 `--db` 指向桌面库即可共享会话、记忆与人格。
+- CLI 与桌面默认使用同一份数据目录；需要隔离时用 `--db` 指向另一份库。
 - `config.toml` 与 DB 双写，以文件为准；CLI 启动时会做一致性校验并回写 DB。
 - API Key 只进 Windows 凭据管理器，不写入 `config.toml`、不进入日志。
 
-### 5.2 3.0 重建库
+### 5.2 重建库（3.2 起）
 
-3.0 是单基线、无升级器：不读取 2.x 的 `assistant.db`，也不提供迁移命令。
+3.2 是单基线、无升级器：`schema_version=5`，3.1 及更早的库不读、不迁移、不自动删除。
 
 1. 备份旧库与 `config.toml`；需要时先 `export` / `diagnostics`。
-2. 删除目标 `ramaria.db`（或换 `--db` 路径）；首次启动自动按基线建库。
+2. 删除目标 `ramaria.db`（或换 `--db` 路径）；首次启动自动按 v5 基线建库。
 3. 重新导入 QQ 记录，按需执行 `blocks rebuild` / `rule relearn` / `style update`。
 4. 核对消息、L1、L2、L3、知识与导入统计。
 
-> 2.x 的 `assistant.db` 可保留作备份，3.0 不会读取或删除。
+> 旧 `assistant.db` 可保留作备份，当前版本不会读取或删除。
 >
-> 若这是 CLI 首次接触该库，按 §1.3 先在桌面完成配置向导，CLI 的 `ask` / `chat` 才会放行。
+> 全新库可直接用 `ramaria setup` 完成配置，不必先打开桌面。
 
 ---
 
@@ -559,13 +593,13 @@ ramaria probe baseline --window-hours 24 --json
 |---|---|
 | `utt` → `blocks` | canonical 名称是 `blocks`（如 `ramaria blocks rebuild`），`utt` 保留为别名。 |
 | `memory` 层级别名 | `l1`↔`summary`、`l2`↔`events`、`l3`↔`profile`。 |
-| `probe dataset` → `probe build` | `dataset` 保留为别名。 |
 | `--json` | 全局信封；`ask --json` 是事件流；`setup` / `chat` 不支持。 |
-| 导出参数 | 3.0 桌面导出参数改 camelCase（`outputPath`）；CLI 仍用 `--output`。 |
-| 库文件 | `assistant.db` → `ramaria.db`；不提供升级。 |
+| 库文件 | `assistant.db` → `ramaria.db`；不提供升级器。 |
+| CLI 默认库 | 由工作目录 `data/ramaria.db` 改为 §1.3 解析链；旧脚本请显式传 `--db`。 |
 | 索引状态 | 删除 `AppState::Indexing`；桌面用 `IndexStatus` + `index-progress`，CLI `index rebuild` 同步执行。 |
-| 线上记忆注入 | `[backend].online_memory_injection` 已删除；线上后端恒注入记忆。 |
+| 线上记忆注入 | 已删除 `[backend].online_memory_injection`；线上后端恒注入记忆。 |
 | 关键词层 | `[retrieval].enable_keyword_fuzzy` 独立控制关键词语义层；`enable_vector` 只控文档向量。 |
+| 评测 | `probe` 命令已移除，能力迁入 `ramaria eval`。 |
 
 ---
 
@@ -573,15 +607,16 @@ ramaria probe baseline --window-hours 24 --json
 
 | 现象 | 处理 |
 |---|---|
-| `ask` / `chat` 提示尚未就绪 | 该库未完成桌面首次配置；先在桌面走完三步向导，或用已配置的库。见 §1.3。 |
-| `ramaria` 命令找不到 | 把 `target\debug` / `target\release` 加入 PATH；安装包不随带 CLI。 |
-| MCP 客户端没有工具 | 确认 `ramaria` 在 PATH；确认 `[mcp].enabled` 已打开；重启客户端。 |
+| `ask` / `chat` 提示尚未就绪 | 该库尚未完成配置；运行 `ramaria setup` 或使用已配置的库。 |
+| `ramaria` 命令找不到 | 使用 CLI zip 解压目录中的 `ramaria.exe` 或绝对路径；安装器不随带 CLI。 |
+| 打开了错误的数据库 | 缺省库是 `%APPDATA%\Ramaria\data\ramaria.db`；旧脚本需显式 `--db`，或设置 `RAMARIA_DB_PATH`。 |
+| MCP 客户端没有工具 | 确认客户端配置使用 CLI 绝对路径、`[mcp].enabled` 已打开；修改后重启客户端。 |
 | MCP 召回为空 | 配置片段必须含 `--db` 桌面库路径；客户端工作目录不确定，缺省会打开另一份库。 |
 | 社交消息无回复 | 检查桌面通道是否启动、绑定是否放行；群聊需 @ 或回复；凭据改动后重新启停通道。 |
 | 导出报路径错误 | 裸文件名按当前目录处理；检查父目录是否存在、是否有写权限；拒绝根目录 / 盘符裸路径。 |
 | 导入解析失败 | 只支持 QQChatExporter v6.x JSON；先 `--dry-run` 验证数据源。 |
 | 索引重建很慢 | CLI 为同步全量重建；大库建议在桌面端用后台重建，或对副本库操作。 |
-| 探针结果缺失 | `probe evaluate` / `report` 缺 `--results` 返回 4；检查参数与文件路径。 |
+| 启动提示数据库版本不兼容 | 3.2 只读 `schema_version=5`；备份后删除或改名旧库，再重新导入。 |
 
 ---
 
